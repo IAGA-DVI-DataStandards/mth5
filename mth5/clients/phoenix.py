@@ -105,6 +105,8 @@ class PhoenixClient(ClientBase):
                     key = fn.stem.split(".")[0].split("_")[0]
                     self._receiver_calibration_dict[key] = fn
                     self._receiver_calibration_files.setdefault(key, []).append(fn)
+                if not self._receiver_calibration_dict:
+                    self._refuse_binary_calibrations(receiver_path, "*.rxcal")
             elif receiver_path.is_file():
                 self._receiver_calibration_dict = {}
                 key = receiver_path.stem.split(".")[0].split("_")[0]
@@ -166,6 +168,8 @@ class PhoenixClient(ClientBase):
                     self._sensor_calibration_files.setdefault(key, []).append(
                         self._sensor_calibration_dict[key]
                     )
+                if not self._sensor_calibration_dict:
+                    self._refuse_binary_calibrations(cal_path, "*.scal")
             elif cal_path.is_file():
                 if not cal_path.exists():
                     raise IOError(f"Could not find {cal_path}")
@@ -175,6 +179,36 @@ class PhoenixClient(ClientBase):
             pass
         else:
             raise ValueError("calibration_path cannot be None")
+
+    def _refuse_binary_calibrations(self, folder: Path, pattern: str) -> None:
+        """Raise if a folder with no JSON calibration holds binary ones.
+
+        EMpower keeps calibrations as binary .rxcal and .scal files, which
+        mt-io does not read, and exports them as JSON. A folder of binary
+        files only would otherwise give no calibration at all, silently.
+
+        Parameters
+        ----------
+        folder : Path
+            The calibration folder given to the client.
+        pattern : str
+            Glob of the binary files, "*.rxcal" or "*.scal".
+
+        Raises
+        ------
+        ValueError
+            If the folder holds binary calibration files.
+        """
+        binary = sorted(fn.name for fn in folder.rglob(pattern))
+        if binary:
+            msg = (
+                f"{folder} holds the binary Phoenix calibrations "
+                f"{', '.join(binary)} and no JSON export of them. mt-io reads "
+                "the EMpower JSON exports only; export them from EMpower as "
+                ".rxcal.json and .scal.json and give that folder."
+            )
+            self.logger.error(msg)
+            raise ValueError(msg)
 
     def _nearest_calibration(self, serial: str, candidates: list, start: MTime):
         """The calibration of `serial` dated nearest before `start`.

@@ -260,3 +260,32 @@ class TestCalibrationByDate:
         assert h1 == pytest.approx(COIL_GAIN * 1e-3, rel=1e-6)
         assert any("10128_60AD9080.rxcal.json" in m for m in messages)
         assert any(f"{COIL}_60AD9080.scal.json" in m for m in messages)
+
+
+class TestBinaryCalibrations:
+    @pytest.mark.parametrize(
+        "kind", ["receiver_calibration_dict", "sensor_calibration_dict"]
+    )
+    def test_binary_files_only(self, tmp_path, kind):
+        """A folder of binary rxcal and scal files only raises, naming them"""
+        cal = tmp_path / "binary"
+        cal.mkdir()
+        for name in ("10128_5F5E1000.rxcal", f"{COIL}_5F5E1000.scal"):
+            (cal / name).write_bytes(b"\x06\x06\x00\x01" + bytes(range(128, 256)))
+        with pytest.raises(ValueError, match="JSON") as error:
+            PhoenixClient(tmp_path, **{kind: cal})
+        name = (
+            "10128_5F5E1000.rxcal" if kind.startswith("receiver") else "5F5E1000.scal"
+        )
+        assert name in str(error.value)
+
+    def test_json_beside_binary(self, survey, tmp_path):
+        """A folder that holds the JSON exports as well reads as before"""
+        data, cal = survey
+        (cal / "10128_5F5E1000.rxcal").write_bytes(bytes(range(128, 256)))
+        (cal / f"{COIL}_5F5E1000.scal").write_bytes(bytes(range(128, 256)))
+        client = PhoenixClient(
+            data, receiver_calibration_dict=cal, sensor_calibration_dict=cal
+        )
+        assert list(client.receiver_calibration_dict) == ["10128"]
+        assert list(client.sensor_calibration_dict) == [str(COIL)]
