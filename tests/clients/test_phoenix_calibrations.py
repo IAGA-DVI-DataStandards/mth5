@@ -53,9 +53,9 @@ def flat_band(max_freq, gain=1.0):
     }
 
 
-def write_rxcal(path, stamp):
-    """A receiver calibration of 10128 dated `stamp`."""
-    bands = [flat_band(f) for f in (10240.0, 2048.0, 225.0, 15.0)]
+def write_rxcal(path, stamp, gain=1.0):
+    """A receiver calibration of 10128 dated `stamp`, of gain `gain`."""
+    bands = [flat_band(f, gain) for f in (10240.0, 2048.0, 225.0, 15.0)]
     path.write_text(
         json.dumps(
             {
@@ -143,6 +143,8 @@ def write_station(folder):
 
 
 BEFORE = int(MTime(time_stamp="2021-03-01T00:00:00").epoch_seconds)
+AFTER = int(MTime(time_stamp="2021-05-26T00:00:00").epoch_seconds)
+LATER = int(MTime(time_stamp="2021-06-30T00:00:00").epoch_seconds)
 
 
 @pytest.fixture
@@ -205,3 +207,56 @@ class TestPhoenixClientCoils:
                     assert ratio == pytest.approx(1 / gain, rel=1e-3)
         finally:
             close_open_files()
+
+
+def chain_gains(h5_path):
+    """The gain at 1 Hz of the archived e1 and h1 chains."""
+    with MTH5() as m:
+        m.open_mth5(h5_path, "r")
+        return [
+            float(
+                np.abs(
+                    m.get_channel(
+                        "MT001", "sr150_0001", comp, survey="TEST"
+                    ).channel_response.complex_response(np.array([1.0]))[0]
+                )
+            )
+            for comp in ("e1", "h1")
+        ]
+
+
+class TestCalibrationByDate:
+    def test_the_one_before_the_recording(self, survey, tmp_path):
+        """With calibrations before and after, the one before is used"""
+        data, cal = survey
+        write_rxcal(cal / "10128_60AD9080.rxcal.json", AFTER, gain=2.0)
+        write_scal(cal / f"{COIL}_60AD9080.scal.json", AFTER, gain=2 * COIL_GAIN)
+        try:
+            e1, h1 = chain_gains(build(data, cal, tmp_path))
+        finally:
+            close_open_files()
+        assert e1 == pytest.approx(DIPOLE / 1000 * 1e-3, rel=1e-6)
+        assert h1 == pytest.approx(COIL_GAIN * 1e-3, rel=1e-6)
+
+    def test_all_dated_after_the_recording(self, tmp_path):
+        """With none before, the first after is used, with a warning"""
+        from loguru import logger
+
+        station = write_station(tmp_path / "data" / "10128_2021-04-27-032436")
+        cal = tmp_path / "cal"
+        cal.mkdir()
+        write_rxcal(cal / "10128_60AD9080.rxcal.json", AFTER)
+        write_rxcal(cal / "10128_60DBB380.rxcal.json", LATER, gain=2.0)
+        write_scal(cal / f"{COIL}_60AD9080.scal.json", AFTER)
+        write_scal(cal / f"{COIL}_60DBB380.scal.json", LATER, gain=2 * COIL_GAIN)
+        messages = []
+        handler = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+        try:
+            e1, h1 = chain_gains(build(station.parent, cal, tmp_path))
+        finally:
+            logger.remove(handler)
+            close_open_files()
+        assert e1 == pytest.approx(DIPOLE / 1000 * 1e-3, rel=1e-6)
+        assert h1 == pytest.approx(COIL_GAIN * 1e-3, rel=1e-6)
+        assert any("10128_60AD9080.rxcal.json" in m for m in messages)
+        assert any(f"{COIL}_60AD9080.scal.json" in m for m in messages)

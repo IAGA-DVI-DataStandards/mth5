@@ -14,6 +14,7 @@ from pathlib import Path
 
 from mt_io.phoenix import PhoenixCollection
 from mt_io.phoenix.readers.calibrations import PhoenixCalibration
+from mt_metadata.common.mttime import MTime
 
 from mth5 import read_file
 from mth5.clients.base import ClientBase
@@ -42,6 +43,10 @@ class PhoenixClient(ClientBase):
             **kwargs,
         )
 
+        # every calibration file found for a serial, so that the one dated
+        # nearest before a recording can be chosen
+        self._receiver_calibration_files = {}
+        self._sensor_calibration_files = {}
         self.receiver_calibration_dict = receiver_calibration_dict
         self.sensor_calibration_dict = sensor_calibration_dict
 
@@ -87,6 +92,7 @@ class PhoenixClient(ClientBase):
         {'RX001': Path('calibrations/RX001_rxcal.json'), ...}
         """
         self._receiver_calibration_dict = {}
+        self._receiver_calibration_files = {}
         if isinstance(value, dict):
             self._receiver_calibration_dict = value
         elif isinstance(value, (str, Path)):
@@ -96,9 +102,9 @@ class PhoenixClient(ClientBase):
                 for fn in list(receiver_path.rglob("*.rxcal.json")) + list(
                     receiver_path.rglob("*.rx_cal.json")
                 ):
-                    self._receiver_calibration_dict[
-                        fn.stem.split(".")[0].split("_")[0]
-                    ] = fn
+                    key = fn.stem.split(".")[0].split("_")[0]
+                    self._receiver_calibration_dict[key] = fn
+                    self._receiver_calibration_files.setdefault(key, []).append(fn)
             elif receiver_path.is_file():
                 self._receiver_calibration_dict = {}
                 key = receiver_path.stem.split(".")[0].split("_")[0]
@@ -147,6 +153,7 @@ class PhoenixClient(ClientBase):
         >>> client.sensor_calibration_dict  # doctest: +SKIP
         {'H001': <PhoenixCalibration object>, ...}
         """
+        self._sensor_calibration_files = {}
         if isinstance(value, dict):
             self._sensor_calibration_dict = value
         elif isinstance(value, (str, Path)):
@@ -154,9 +161,11 @@ class PhoenixClient(ClientBase):
             cal_path = Path(value)
             if cal_path.is_dir():
                 for fn in cal_path.rglob("*scal.json"):
-                    self._sensor_calibration_dict[
-                        fn.stem.split(".")[0].split("_")[0]
-                    ] = PhoenixCalibration(fn)
+                    key = fn.stem.split(".")[0].split("_")[0]
+                    self._sensor_calibration_dict[key] = PhoenixCalibration(fn)
+                    self._sensor_calibration_files.setdefault(key, []).append(
+                        self._sensor_calibration_dict[key]
+                    )
             elif cal_path.is_file():
                 if not cal_path.exists():
                     raise IOError(f"Could not find {cal_path}")
@@ -167,7 +176,72 @@ class PhoenixClient(ClientBase):
         else:
             raise ValueError("calibration_path cannot be None")
 
-    def _get_coil_calibration(self, collection_metadata, component: str):
+    def _nearest_calibration(self, serial: str, candidates: list, start: MTime):
+        """The calibration of `serial` dated nearest before `start`.
+
+        A calibration folder can hold several calibrations of one receiver
+        or coil, made before and after a survey. The one in use is the
+        last made before the recording; if every one is later, the first of
+        them is taken, with a warning.
+
+        Parameters
+        ----------
+        serial : str
+            Serial number of the receiver or coil.
+        candidates : list
+            PhoenixCalibration objects or paths of its calibration files.
+        start : MTime
+            Start of the recording.
+
+        Returns
+        -------
+        PhoenixCalibration or Path
+            The chosen calibration.
+        """
+        dated = []
+        for item in candidates:
+            cal = (
+                item
+                if isinstance(item, PhoenixCalibration)
+                else PhoenixCalibration(item)
+            )
+            dated.append((cal.calibration_date, cal.cal_fn.name, item))
+        dated.sort(key=lambda x: (x[0], x[1]))
+        before = [x for x in dated if x[0] <= start]
+        if before:
+            date, name, item = before[-1]
+        else:
+            date, name, item = dated[0]
+            self.logger.warning(
+                f"Every calibration of {serial} is dated after the recording "
+                f"of {start.isoformat()}; using the first, {name} of {date.isoformat()}"
+            )
+        if len(dated) > 1:
+            self.logger.info(
+                f"Calibration of {serial} for the recording of {start.isoformat()}: "
+                f"{name} of {date.isoformat()}"
+            )
+        return item
+
+    def _get_station_start(self, station_dict: dict) -> MTime | None:
+        """The earliest start of the runs of a station, None if not known."""
+        try:
+            return MTime(time_stamp=min(df.start.min() for df in station_dict.values()))
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    def _get_receiver_calibration(self, serial: str, start: MTime | None):
+        """The receiver calibration of `serial` for a recording from `start`."""
+        candidates = self._receiver_calibration_files.get(serial, [])
+        if start is not None and len(candidates) > 1:
+            return self._nearest_calibration(
+                serial, self._receiver_calibration_files[serial], start
+            )
+        return self.receiver_calibration_dict[serial]
+
+    def _get_coil_calibration(
+        self, collection_metadata, component: str, start: MTime | None = None
+    ):
         """The sensor calibration of the coil on a magnetic channel.
 
         Parameters
@@ -176,6 +250,9 @@ class PhoenixClient(ClientBase):
             Receiver metadata of the station.
         component : str
             Channel component, such as 'h1' or 'e1'.
+        start : MTime, optional
+            Start of the recording, to choose among several calibrations of
+            the coil.
 
         Returns
         -------
@@ -189,6 +266,9 @@ class PhoenixClient(ClientBase):
             sensor_id = getattr(collection_metadata, f"{component}_metadata").sensor.id
         except (AttributeError, ValueError):
             return None
+        candidates = self._sensor_calibration_files.get(sensor_id, [])
+        if start is not None and len(candidates) > 1:
+            return self._nearest_calibration(sensor_id, candidates, start)
         if sensor_id in self.sensor_calibration_dict:
             return self.sensor_calibration_dict[sensor_id]
         self.logger.warning(f"Could not find coil {sensor_id} in sensor calibrations.")
@@ -221,7 +301,9 @@ class PhoenixClient(ClientBase):
         The reader builds each channel's response from the receiver
         calibration and, for a magnetic channel, the calibration of its coil
         from ``sensor_calibration_dict``, so the coil stage comes first in
-        the chain and carries the coil's name.
+        the chain and carries the coil's name. Where a calibration folder
+        holds several calibrations of one receiver or coil, the one dated
+        nearest before the start of the station's recording is used.
 
         Examples
         --------
@@ -249,11 +331,13 @@ class PhoenixClient(ClientBase):
                 station_group = survey_group.stations_group.add_station(
                     station_metadata.id, station_metadata=station_metadata
                 )
+                # the start of the recording, to choose among calibrations
+                station_start = self._get_station_start(station_dict)
                 # get receiver calibration file if it exists
                 try:
-                    rxcal_fn = self.receiver_calibration_dict[
-                        collection_metadata.instrument_id
-                    ]
+                    rxcal_fn = self._get_receiver_calibration(
+                        collection_metadata.instrument_id, station_start
+                    )
                 except KeyError:
                     rxcal_fn = None
                     self.logger.warning(
@@ -283,7 +367,9 @@ class PhoenixClient(ClientBase):
                                         "channel_map": collection_metadata.channel_map,
                                         "rxcal_fn": rxcal_fn,
                                         "scal_fn": self._get_coil_calibration(
-                                            collection_metadata, row.component
+                                            collection_metadata,
+                                            row.component,
+                                            station_start,
                                         ),
                                     },
                                 )
