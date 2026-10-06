@@ -14,7 +14,6 @@ from pathlib import Path
 
 from mt_io.phoenix import PhoenixCollection
 from mt_io.phoenix.readers.calibrations import PhoenixCalibration
-from mt_metadata.timeseries import AppliedFilter
 
 from mth5 import read_file
 from mth5.clients.base import ClientBase
@@ -168,6 +167,33 @@ class PhoenixClient(ClientBase):
         else:
             raise ValueError("calibration_path cannot be None")
 
+    def _get_coil_calibration(self, collection_metadata, component: str):
+        """The sensor calibration of the coil on a magnetic channel.
+
+        Parameters
+        ----------
+        collection_metadata : PhoenixReceiverMetadata
+            Receiver metadata of the station.
+        component : str
+            Channel component, such as 'h1' or 'e1'.
+
+        Returns
+        -------
+        PhoenixCalibration, str, Path or None
+            The calibration of the channel's coil, None for an electric
+            channel or a coil with no calibration.
+        """
+        if not component.startswith("h"):
+            return None
+        try:
+            sensor_id = getattr(collection_metadata, f"{component}_metadata").sensor.id
+        except (AttributeError, ValueError):
+            return None
+        if sensor_id in self.sensor_calibration_dict:
+            return self.sensor_calibration_dict[sensor_id]
+        self.logger.warning(f"Could not find coil {sensor_id} in sensor calibrations.")
+        return None
+
     def make_mth5_from_phoenix(self, **kwargs: dict) -> str | Path | None:
         """Make an MTH5 from Phoenix files.
 
@@ -191,6 +217,11 @@ class PhoenixClient(ClientBase):
         station in the order of the burst starts (sr24k_0001, sr24k_0002,
         ...). For a segmented file ``read_file`` gives every burst in a list,
         and the row's ``segment`` names the one that belongs to the run.
+
+        The reader builds each channel's response from the receiver
+        calibration and, for a magnetic channel, the calibration of its coil
+        from ``sensor_calibration_dict``, so the coil stage comes first in
+        the chain and carries the coil's name.
 
         Examples
         --------
@@ -251,6 +282,9 @@ class PhoenixClient(ClientBase):
                                     **{
                                         "channel_map": collection_metadata.channel_map,
                                         "rxcal_fn": rxcal_fn,
+                                        "scal_fn": self._get_coil_calibration(
+                                            collection_metadata, row.component
+                                        ),
                                     },
                                 )
                         except OSError as error:
@@ -266,41 +300,6 @@ class PhoenixClient(ClientBase):
                         if isinstance(ch_ts, list):
                             run_bursts[row.fn] = ch_ts
                             ch_ts = ch_ts[int(row.segment)]
-
-                        if ch_ts.component in ["h1", "h2", "h3"]:
-                            # for phx coils from generic response curves
-                            if (
-                                ch_ts.channel_metadata.sensor.id
-                                in self.sensor_calibration_dict.keys()
-                            ):
-                                pc = self.sensor_calibration_dict[
-                                    ch_ts.channel_metadata.sensor.id
-                                ]
-                                for key in pc.__dict__.keys():
-                                    if key.startswith("h"):
-                                        break
-                                coil_fap = getattr(pc, key)
-
-                                # create applied filter
-                                applied_filter = AppliedFilter(
-                                    name=coil_fap.name,
-                                    applied=True,
-                                    stage=len(ch_ts.channel_metadata.filters),
-                                )
-
-                                # update existing filter if it exists, otherwise add it
-                                ch_ts.channel_metadata.add_filter(applied_filter)
-
-                                # update existing filter in channel response if it exists, otherwise add it
-                                if coil_fap.name not in ch_ts.channel_response.names:
-                                    ch_ts.channel_response.add_filter(coil_fap)
-                                else:
-                                    ch_ts.channel_response.replace_filter(coil_fap)
-
-                            else:
-                                self.logger.warning(
-                                    f"Could not find coil {ch_ts.channel_metadata.sensor.id} in sensor calibrations."
-                                )
 
                         # check to make sure all filters are applied True
                         # this is a hack for now.

@@ -1,0 +1,207 @@
+"""PhoenixClient calibrates Phoenix channels from EMpower JSON files.
+
+The station is written here in the MTU-5C layout: a 128 byte header and a
+td_150 file of float32 samples for E1 and H1, with a recmeta.json, and the
+calibrations beside it: a receiver calibration (rxcal.json) of flat bands
+and a coil calibration (scal.json) of a flat gain.
+"""
+
+import json
+import struct
+
+import numpy as np
+import pytest
+from mt_metadata.common.mttime import MTime
+
+from mth5.clients.phoenix import PhoenixClient
+from mth5.mth5 import MTH5
+from mth5.utils.helpers import close_open_files
+
+RECORDING_ID = 1619493876
+COIL = 50001
+COIL_GAIN = 25.0
+DIPOLE = 100.0
+
+
+def header(channel, electric):
+    """A 128 byte td_150 header of `channel`, file sequence 1."""
+    head = bytearray(128)
+    struct.pack_into("<BBH", head, 0, 2, 2, 128)
+    head[4:12] = b"MTU-5C\x00\x00"
+    head[12:20] = b"10128\x00\x00\x00"
+    struct.pack_into("<IBIH", head, 20, RECORDING_ID, channel, 1, 360)
+    head[52] = 0x08 if electric else 0x00
+    struct.pack_into("<HbBIH", head, 59, 150, 0, 4, 64, 0)
+    struct.pack_into("<fff", head, 71, 20.0, 10.0, 30.0)
+    return bytes(head)
+
+
+def samples():
+    """A sine of a millivolt at 5 Hz, the samples of both channels."""
+    t = np.arange(3000) / 150.0
+    return (1e-3 * np.sin(2 * np.pi * 5.0 * t)).astype(np.float32)
+
+
+def flat_band(max_freq, gain=1.0):
+    """A calibration band of one gain and zero phase up to `max_freq` Hz."""
+    freq = np.logspace(-5, np.log10(max_freq), 40).tolist()
+    return {
+        "num_records": len(freq),
+        "freq_Hz": freq,
+        "magnitude": [gain] * len(freq),
+        "phs_deg": [0.0] * len(freq),
+    }
+
+
+def write_rxcal(path, stamp):
+    """A receiver calibration of 10128 dated `stamp`."""
+    bands = [flat_band(f) for f in (10240.0, 2048.0, 225.0, 15.0)]
+    path.write_text(
+        json.dumps(
+            {
+                "file_type": "receiver calibration",
+                "instrument_type": "MTU-5C",
+                "instrument_model": "RMT03",
+                "inst_serial": "10128",
+                "timestamp_utc": stamp,
+                "num_channels": 2,
+                "cal_data": [
+                    {"tag": tag, "num_of_responses": 4, "chan_data": bands}
+                    for tag in ("E1", "H1")
+                ],
+            }
+        )
+    )
+    return path
+
+
+def write_scal(path, stamp, gain=COIL_GAIN):
+    """A calibration of coil COIL dated `stamp`, `gain` mV/nT throughout."""
+    path.write_text(
+        json.dumps(
+            {
+                "file_type": "sensor calibration",
+                "instrument_type": "MTU-5C",
+                "instrument_model": "RMT03",
+                "inst_serial": "10001",
+                "sensor_serial": str(COIL),
+                "timestamp_utc": stamp,
+                "num_channels": 1,
+                "cal_data": [
+                    {
+                        "tag": "H1",
+                        "num_of_responses": 1,
+                        "chan_data": [flat_band(10240.0, gain)],
+                    }
+                ],
+            }
+        )
+    )
+    return path
+
+
+def write_station(folder):
+    """A station of an E1 and an H1 td_150 file."""
+    common = {"ga": 1, "lp": 10000, "sampleRate": 150}
+    recmeta = {
+        "instid": "10128",
+        "start": "2021-04-27T03:24:36+00:00",
+        "stop": "2021-04-27T04:24:36+00:00",
+        "receiver_commercial_name": "MTU-5C",
+        "receiver_model": "RMT03",
+        "motherboard": {"mb_fw_ver": "1"},
+        "layout": {
+            "Station_Name": "MT001",
+            "Survey_Name": "TEST",
+            "Company_Name": "",
+            "Notes": "",
+            "Operator": "",
+        },
+        "channel_map": {"mapping": [{"idx": 0, "tag": "E1"}, {"idx": 1, "tag": "H1"}]},
+        "chconfig": {
+            "chans": [
+                dict(common, tag="E1", length1=50, length2=50, pot_p=1, pot_n=1),
+                dict(common, tag="H1", serial=COIL, type_name="MTC-150"),
+            ]
+        },
+        "timing": {
+            "gps_lat": 10.0,
+            "gps_lon": 20.0,
+            "gps_alt": 30.0,
+            "tm_drift": 0.0,
+        },
+    }
+    folder.mkdir(parents=True)
+    (folder / "recmeta.json").write_text(json.dumps(recmeta))
+    for channel, electric in ((0, True), (1, False)):
+        (folder / str(channel)).mkdir()
+        stem = f"10128_{RECORDING_ID:08X}_{channel}_00000001.td_150"
+        (folder / str(channel) / stem).write_bytes(
+            header(channel, electric) + samples().tobytes()
+        )
+    return folder
+
+
+BEFORE = int(MTime(time_stamp="2021-03-01T00:00:00").epoch_seconds)
+
+
+@pytest.fixture
+def survey(tmp_path):
+    """A station folder and a folder of its calibrations."""
+    station = write_station(tmp_path / "data" / "10128_2021-04-27-032436")
+    cal = tmp_path / "cal"
+    cal.mkdir()
+    write_rxcal(cal / "10128_603C2E00.rxcal.json", BEFORE)
+    write_scal(cal / f"{COIL}_603C2E00.scal.json", BEFORE)
+    return station.parent, cal
+
+
+def build(data, cal, tmp_path):
+    """Run the client with the calibration folder; the path of the MTH5."""
+    client = PhoenixClient(
+        data,
+        sample_rates=[150],
+        save_path=tmp_path / "phoenix.h5",
+        receiver_calibration_dict=cal,
+        sensor_calibration_dict=cal,
+    )
+    return client.make_mth5_from_phoenix()
+
+
+class TestPhoenixClientCoils:
+    def test_coil_stage_heads_the_chain(self, survey, tmp_path):
+        """The archived h1 chain starts at the coil, named for its serial"""
+        h5_path = build(*survey, tmp_path)
+        try:
+            with MTH5() as m:
+                m.open_mth5(h5_path, "r")
+                h1 = m.get_channel("MT001", "sr150_0001", "h1", survey="TEST")
+                response = h1.channel_response
+                assert response.names[0] == f"coil_{COIL}_response"
+                assert response.names[1] == "mv_to_v"
+                assert response.units_in == "nanoTesla"
+                assert response.units_out == "Volt"
+                names = [f.name for f in h1.metadata.filters]
+                assert names == response.names
+        finally:
+            close_open_files()
+
+    def test_archived_channels_calibrate(self, survey, tmp_path):
+        """Read back, e1 calibrates to mV/km and h1 to nT by their gains"""
+        h5_path = build(*survey, tmp_path)
+        try:
+            with MTH5() as m:
+                m.open_mth5(h5_path, "r")
+                for comp, units, gain in (
+                    ("e1", "milliVolt per kilometer", DIPOLE / 1000 * 1e-3),
+                    ("h1", "nanoTesla", COIL_GAIN * 1e-3),
+                ):
+                    ch = m.get_channel(
+                        "MT001", "sr150_0001", comp, survey="TEST"
+                    ).to_channel_ts()
+                    calibrated = ch.remove_instrument_response()
+                    assert calibrated.channel_metadata.units == units
+                    ratio = calibrated.ts.std() / ch.ts.std()
+                    assert ratio == pytest.approx(1 / gain, rel=1e-3)
+        finally:
+            close_open_files()
