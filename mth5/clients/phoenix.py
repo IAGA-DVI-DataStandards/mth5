@@ -155,6 +155,7 @@ class PhoenixClient(ClientBase):
         >>> client.sensor_calibration_dict  # doctest: +SKIP
         {'H001': <PhoenixCalibration object>, ...}
         """
+        self._sensor_calibration_dict = {}
         self._sensor_calibration_files = {}
         if isinstance(value, dict):
             self._sensor_calibration_dict = value

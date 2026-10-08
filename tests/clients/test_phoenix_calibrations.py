@@ -289,3 +289,31 @@ class TestBinaryCalibrations:
         )
         assert list(client.receiver_calibration_dict) == ["10128"]
         assert list(client.sensor_calibration_dict) == [str(COIL)]
+
+
+class TestNoCalibrations:
+    def test_none_for_the_coils(self, tmp_path):
+        """No sensor calibrations given leaves an empty dictionary"""
+        client = PhoenixClient(tmp_path, sensor_calibration_dict=None)
+        assert client.sensor_calibration_dict == {}
+
+    def test_from_phoenix_without_any(self, tmp_path):
+        """MakeMTH5.from_phoenix builds an archive with no calibration"""
+        from mth5.clients import MakeMTH5
+
+        station = write_station(tmp_path / "data" / "10128_2021-04-27-032436")
+        h5_path = MakeMTH5.from_phoenix(
+            station.parent,
+            mth5_filename="phoenix.h5",
+            save_path=tmp_path,
+            sample_rates=[150],
+        )
+        try:
+            with MTH5() as m:
+                m.open_mth5(h5_path, "r")
+                assert sorted(m.channel_summary.to_dataframe().component) == [
+                    "e1",
+                    "h1",
+                ]
+        finally:
+            close_open_files()
