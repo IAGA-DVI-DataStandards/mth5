@@ -3,7 +3,7 @@
 The station is written here in the MTU-5C layout: a 128 byte header and a
 td_150 file of float32 samples for E1 and H1, with a recmeta.json, and the
 calibrations beside it: a receiver calibration (rxcal.json) of flat bands
-and a coil calibration (scal.json) of a flat gain.
+and a coil calibration (scal.json, or the binary scal) of a flat gain.
 """
 
 import json
@@ -97,6 +97,25 @@ def write_scal(path, stamp, gain=COIL_GAIN):
             }
         )
     )
+    return path
+
+
+def write_binary_scal(path, stamp, gain=COIL_GAIN):
+    """A binary calibration of coil COIL dated `stamp`, `gain` mV/nT throughout."""
+    freq = np.logspace(-5, np.log10(10240.0), 40)[::-1]
+    header = bytearray(256)
+    header[0:4] = b"\x05\x06\x00\x01"
+    struct.pack_into("<I", header, 4, stamp)
+    header[8:13] = b"10001"
+    header[59:64] = str(COIL).encode()
+    header[125:130] = b"RMT03"
+    block = bytearray(72)
+    block[30:32] = b"H1"
+    block[71] = 1
+    band = bytearray(12)
+    band[11] = len(freq)
+    records = b"".join(struct.pack("<3f20x", f, gain, 0.0) for f in freq)
+    path.write_bytes(bytes(header + block + band) + records)
     return path
 
 
@@ -263,32 +282,73 @@ class TestCalibrationByDate:
 
 
 class TestBinaryCalibrations:
-    @pytest.mark.parametrize(
-        "kind", ["receiver_calibration_dict", "sensor_calibration_dict"]
-    )
-    def test_binary_files_only(self, tmp_path, kind):
-        """A folder of binary rxcal and scal files only raises, naming them"""
+    def test_binary_files_only(self, tmp_path):
+        """A folder of binary rxcal files only raises, naming them"""
         cal = tmp_path / "binary"
         cal.mkdir()
-        for name in ("10128_5F5E1000.rxcal", f"{COIL}_5F5E1000.scal"):
-            (cal / name).write_bytes(b"\x06\x06\x00\x01" + bytes(range(128, 256)))
-        with pytest.raises(ValueError, match="JSON") as error:
-            PhoenixClient(tmp_path, **{kind: cal})
-        name = (
-            "10128_5F5E1000.rxcal" if kind.startswith("receiver") else "5F5E1000.scal"
+        (cal / "10128_5F5E1000.rxcal").write_bytes(
+            b"\x06\x06\x00\x01" + bytes(range(128, 256))
         )
-        assert name in str(error.value)
+        with pytest.raises(ValueError, match="JSON") as error:
+            PhoenixClient(tmp_path, receiver_calibration_dict=cal)
+        assert "10128_5F5E1000.rxcal" in str(error.value)
 
     def test_json_beside_binary(self, survey, tmp_path):
-        """A folder that holds the JSON exports as well reads as before"""
+        """Binary files beside their JSON exports are left to the exports"""
         data, cal = survey
-        (cal / "10128_5F5E1000.rxcal").write_bytes(bytes(range(128, 256)))
-        (cal / f"{COIL}_5F5E1000.scal").write_bytes(bytes(range(128, 256)))
+        (cal / "10128_603C2E00.rxcal").write_bytes(bytes(range(128, 256)))
+        (cal / f"{COIL}_603C2E00.scal").write_bytes(bytes(range(128, 256)))
         client = PhoenixClient(
             data, receiver_calibration_dict=cal, sensor_calibration_dict=cal
         )
         assert list(client.receiver_calibration_dict) == ["10128"]
         assert list(client.sensor_calibration_dict) == [str(COIL)]
+        assert len(client._sensor_calibration_files[str(COIL)]) == 1
+
+
+class TestBinaryCoilCalibrations:
+    def test_binary_coil_heads_the_chain(self, tmp_path):
+        """A binary scal gives the coil stage, and h1 calibrates to nT"""
+        station = write_station(tmp_path / "data" / "10128_2021-04-27-032436")
+        cal = tmp_path / "cal"
+        cal.mkdir()
+        write_rxcal(cal / "10128_603C2E00.rxcal.json", BEFORE)
+        write_binary_scal(cal / f"{COIL}_603C2E00.scal", BEFORE)
+        h5_path = build(station.parent, cal, tmp_path)
+        try:
+            with MTH5() as m:
+                m.open_mth5(h5_path, "r")
+                h1 = m.get_channel("MT001", "sr150_0001", "h1", survey="TEST")
+                assert h1.channel_response.names[0] == f"coil_{COIL}_response"
+                assert h1.channel_response.units_in == "nanoTesla"
+                ch = h1.to_channel_ts()
+                calibrated = ch.remove_instrument_response()
+                ratio = calibrated.ts.std() / ch.ts.std()
+                assert ratio == pytest.approx(1 / (COIL_GAIN * 1e-3), rel=1e-3)
+        finally:
+            close_open_files()
+
+    def test_binary_and_json_chosen_by_date(self, survey, tmp_path):
+        """A binary scal dated before the recording is taken over a later JSON"""
+        data, cal = survey
+        (cal / f"{COIL}_603C2E00.scal.json").unlink()
+        write_binary_scal(cal / f"{COIL}_603C2E00.scal", BEFORE)
+        write_scal(cal / f"{COIL}_60AD9080.scal.json", AFTER, gain=2 * COIL_GAIN)
+        try:
+            _, h1 = chain_gains(build(data, cal, tmp_path))
+        finally:
+            close_open_files()
+        assert h1 == pytest.approx(COIL_GAIN * 1e-3, rel=1e-6)
+
+    def test_receiver_with_binary_only(self, survey, tmp_path):
+        """A receiver with a binary rxcal only raises, naming it and the JSON"""
+        data, cal = survey
+        (cal / "10002_5F5E1000.rxcal").write_bytes(
+            b"\x06\x06\x00\x01" + bytes(range(128, 256))
+        )
+        with pytest.raises(ValueError, match="receiver 10002") as error:
+            PhoenixClient(data, receiver_calibration_dict=cal)
+        assert "10002_5F5E1000.rxcal.json" in str(error.value)
 
 
 class TestNoCalibrations:
