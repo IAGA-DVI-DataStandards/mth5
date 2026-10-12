@@ -100,14 +100,21 @@ def write_scal(path, stamp, gain=COIL_GAIN):
     return path
 
 
-def write_binary_scal(path, stamp, gain=COIL_GAIN):
-    """A binary calibration of coil COIL dated `stamp`, `gain` mV/nT throughout."""
-    freq = np.logspace(-5, np.log10(10240.0), 40)[::-1]
+def write_binary_scal(
+    path, stamp, gain=COIL_GAIN, generation=0x06, n_records=40, model=""
+):
+    """A binary calibration of coil COIL dated `stamp`, `gain` mV/nT throughout.
+
+    `generation` is the firmware generation in byte 1 and `model` the coil
+    model at byte 69, left empty by default.
+    """
+    freq = np.logspace(-5, np.log10(10240.0), n_records)[::-1]
     header = bytearray(256)
-    header[0:4] = b"\x05\x06\x00\x01"
+    header[0:4] = bytes([0x05, generation, 0x00, 0x01])
     struct.pack_into("<I", header, 4, stamp)
     header[8:13] = b"10001"
     header[59:64] = str(COIL).encode()
+    header[69 : 69 + len(model)] = model.encode()
     header[125:130] = b"RMT03"
     block = bytearray(72)
     block[30:32] = b"H1"
@@ -143,7 +150,7 @@ def write_binary_rxcal(path, stamp, generation=0x06):
     return path
 
 
-def write_station(folder):
+def write_station(folder, coil_model="MTC-150"):
     """A station of an E1 and an H1 td_150 file."""
     common = {"ga": 1, "lp": 10000, "sampleRate": 150}
     recmeta = {
@@ -164,7 +171,7 @@ def write_station(folder):
         "chconfig": {
             "chans": [
                 dict(common, tag="E1", length1=50, length2=50, pot_p=1, pot_n=1),
-                dict(common, tag="H1", serial=COIL, type_name="MTC-150"),
+                dict(common, tag="H1", serial=COIL, type_name=coil_model),
             ]
         },
         "timing": {
@@ -375,6 +382,37 @@ class TestBinaryCoilCalibrations:
         assert "10002_5F5E1000.rxcal.json" in str(error.value)
 
 
+class TestCoilGenerations:
+    @pytest.mark.parametrize(
+        "generation, n_records", [(0x05, 68), (0x07, 75)], ids=["05", "07"]
+    )
+    def test_coil_of_another_generation(self, tmp_path, generation, n_records):
+        """A binary scal of another firmware generation calibrates h1 to nT"""
+        station = write_station(tmp_path / "data" / "10128_2021-04-27-032436")
+        cal = tmp_path / "cal"
+        cal.mkdir()
+        write_rxcal(cal / "10128_603C2E00.rxcal.json", BEFORE)
+        write_binary_scal(
+            cal / f"{COIL}_603C2E00.scal",
+            BEFORE,
+            generation=generation,
+            n_records=n_records,
+            model="MTC-150",
+        )
+        h5_path = build(station.parent, cal, tmp_path)
+        try:
+            with MTH5() as m:
+                m.open_mth5(h5_path, "r")
+                h1 = m.get_channel("MT001", "sr150_0001", "h1", survey="TEST")
+                assert h1.channel_response.names[0] == f"coil_{COIL}_response"
+                ch = h1.to_channel_ts()
+                calibrated = ch.remove_instrument_response()
+                ratio = calibrated.ts.std() / ch.ts.std()
+                assert ratio == pytest.approx(1 / (COIL_GAIN * 1e-3), rel=1e-3)
+        finally:
+            close_open_files()
+
+
 class TestBinaryReceiverFile:
     @pytest.mark.parametrize("generation", [0x05, 0x07], ids=["05", "07"])
     def test_binary_receiver_file_refused(self, tmp_path, generation):
@@ -392,6 +430,62 @@ class TestBinaryReceiverFile:
         export = write_rxcal(tmp_path / "10128_603C2E00.rxcal.json", BEFORE)
         client = PhoenixClient(tmp_path, receiver_calibration_dict=fn)
         assert client.receiver_calibration_dict == {"10128": export}
+
+
+def build_logged(station, cal, tmp_path):
+    """Build with the calibration folder; the warnings logged."""
+    from loguru import logger
+
+    messages = []
+    handler = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        h5_path = build(station.parent, cal, tmp_path)
+    finally:
+        logger.remove(handler)
+    return h5_path, messages
+
+
+class TestCoilModel:
+    def test_model_mismatch_logged(self, tmp_path):
+        """A binary scal of another coil model than recmeta warns and is used"""
+        station = write_station(
+            tmp_path / "data" / "10128_2021-04-27-032436", coil_model="MTC-150"
+        )
+        cal = tmp_path / "cal"
+        cal.mkdir()
+        write_rxcal(cal / "10128_603C2E00.rxcal.json", BEFORE)
+        write_binary_scal(
+            cal / f"{COIL}_603C2E00.scal", BEFORE, generation=0x07, model="MTC-155"
+        )
+        h5_path, messages = build_logged(station, cal, tmp_path)
+        try:
+            with MTH5() as m:
+                m.open_mth5(h5_path, "r")
+                h1 = m.get_channel("MT001", "sr150_0001", "h1", survey="TEST")
+                assert h1.channel_response.names[0] == f"coil_{COIL}_response"
+        finally:
+            close_open_files()
+        mismatch = [m for m in messages if "MTC-155" in m]
+        assert len(mismatch) == 1
+        assert "MTC-150" in mismatch[0]
+        assert f"{COIL}_603C2E00.scal" in mismatch[0]
+
+    def test_model_match_quiet(self, tmp_path):
+        """A binary scal of the coil model in recmeta logs no model warning"""
+        station = write_station(
+            tmp_path / "data" / "10128_2021-04-27-032436", coil_model="MTC-155"
+        )
+        cal = tmp_path / "cal"
+        cal.mkdir()
+        write_rxcal(cal / "10128_603C2E00.rxcal.json", BEFORE)
+        write_binary_scal(
+            cal / f"{COIL}_603C2E00.scal", BEFORE, generation=0x07, model="MTC-155"
+        )
+        try:
+            _, messages = build_logged(station, cal, tmp_path)
+        finally:
+            close_open_files()
+        assert not any("MTC-155" in m for m in messages)
 
 
 class TestNoCalibrations:

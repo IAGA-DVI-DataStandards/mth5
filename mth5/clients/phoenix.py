@@ -47,6 +47,9 @@ class PhoenixClient(ClientBase):
         # nearest before a recording can be chosen
         self._receiver_calibration_files = {}
         self._sensor_calibration_files = {}
+        # coils whose calibration names another model than the recording,
+        # logged once each
+        self._coil_model_mismatches = set()
         self.receiver_calibration_dict = receiver_calibration_dict
         self.sensor_calibration_dict = sensor_calibration_dict
 
@@ -372,20 +375,65 @@ class PhoenixClient(ClientBase):
         PhoenixCalibration, str, Path or None
             The calibration of the channel's coil, None for an electric
             channel or a coil with no calibration.
+
+        Notes
+        -----
+        A binary coil calibration names the coil model, which its JSON
+        export does not. Where it names another model than the receiver
+        metadata of the recording for the same serial, the calibration is
+        still used and the difference is logged as a warning.
         """
         if not component.startswith("h"):
             return None
         try:
-            sensor_id = getattr(collection_metadata, f"{component}_metadata").sensor.id
+            sensor = getattr(collection_metadata, f"{component}_metadata").sensor
+            sensor_id = sensor.id
         except (AttributeError, ValueError):
             return None
         candidates = self._sensor_calibration_files.get(sensor_id, [])
         if start is not None and len(candidates) > 1:
-            return self._nearest_calibration(sensor_id, candidates, start)
-        if sensor_id in self.sensor_calibration_dict:
-            return self.sensor_calibration_dict[sensor_id]
-        self.logger.warning(f"Could not find coil {sensor_id} in sensor calibrations.")
-        return None
+            calibration = self._nearest_calibration(sensor_id, candidates, start)
+        elif sensor_id in self.sensor_calibration_dict:
+            calibration = self.sensor_calibration_dict[sensor_id]
+        else:
+            self.logger.warning(
+                f"Could not find coil {sensor_id} in sensor calibrations."
+            )
+            return None
+        self._check_coil_model(sensor, component, calibration)
+        return calibration
+
+    def _check_coil_model(self, sensor, component: str, calibration) -> None:
+        """Log a coil whose calibration names another model than the recording.
+
+        Parameters
+        ----------
+        sensor : Sensor
+            The sensor of the magnetic channel, from the receiver metadata.
+        component : str
+            Channel component, such as 'h1'.
+        calibration : PhoenixCalibration, str or Path
+            The calibration chosen for the coil; only a PhoenixCalibration
+            read from a binary file holds the model.
+        """
+        if not isinstance(calibration, PhoenixCalibration):
+            return
+        calibrated_model = getattr(calibration.obj, "sensor_model", None)
+        recorded_model = sensor.model
+        if not calibrated_model or not recorded_model:
+            return
+        if calibrated_model.strip().lower() == recorded_model.strip().lower():
+            return
+        key = (sensor.id, calibration.cal_fn.name, recorded_model)
+        if key in self._coil_model_mismatches:
+            return
+        self._coil_model_mismatches.add(key)
+        self.logger.warning(
+            f"Coil {sensor.id} on {component} is recorded as {recorded_model} in "
+            f"the receiver metadata, but its calibration {calibration.cal_fn.name} "
+            f"was made for {calibrated_model}; the calibration of serial "
+            f"{sensor.id} is used."
+        )
 
     def make_mth5_from_phoenix(self, **kwargs: dict) -> str | Path | None:
         """Make an MTH5 from Phoenix files.
