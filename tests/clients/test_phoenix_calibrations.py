@@ -119,6 +119,30 @@ def write_binary_scal(path, stamp, gain=COIL_GAIN):
     return path
 
 
+def write_binary_rxcal(path, stamp, generation=0x06):
+    """A binary receiver calibration of 10128 dated `stamp`, E1 and H1."""
+    header = bytearray(256)
+    header[0:4] = bytes([0x06, generation, 0x00, 0x01])
+    struct.pack_into("<I", header, 4, stamp)
+    header[8:13] = b"10128"
+    header[125:130] = b"RMT03"
+    blocks = b""
+    for tag in (b"E1", b"H1"):
+        block = bytearray(72)
+        block[30:32] = tag
+        block[71] = 4
+        blocks += bytes(block)
+        for index, max_freq in enumerate((10240.0, 2048.0, 225.0, 15.0)):
+            freq = np.logspace(np.log10(max_freq), np.log10(max_freq) - 1, 10)
+            band = bytearray(12)
+            band[0] = index
+            band[11] = len(freq)
+            blocks += bytes(band)
+            blocks += b"".join(struct.pack("<3f20x", f, 1.0, 0.0) for f in freq)
+    path.write_bytes(bytes(header) + blocks)
+    return path
+
+
 def write_station(folder):
     """A station of an E1 and an H1 td_150 file."""
     common = {"ga": 1, "lp": 10000, "sampleRate": 150}
@@ -349,6 +373,25 @@ class TestBinaryCoilCalibrations:
         with pytest.raises(ValueError, match="receiver 10002") as error:
             PhoenixClient(data, receiver_calibration_dict=cal)
         assert "10002_5F5E1000.rxcal.json" in str(error.value)
+
+
+class TestBinaryReceiverFile:
+    @pytest.mark.parametrize("generation", [0x05, 0x07], ids=["05", "07"])
+    def test_binary_receiver_file_refused(self, tmp_path, generation):
+        """A binary rxcal given alone, with no export, raises the receiver message"""
+        fn = write_binary_rxcal(tmp_path / "10128_603C2E00.rxcal", BEFORE, generation)
+        with pytest.raises(ValueError, match="receiver 10128") as error:
+            PhoenixClient(tmp_path, receiver_calibration_dict=fn)
+        assert "10128_603C2E00.rxcal.json" in str(error.value)
+        assert "low-frequency curve" in str(error.value)
+        assert "coil" not in str(error.value)
+
+    def test_binary_receiver_file_left_to_its_export(self, tmp_path):
+        """A binary rxcal given alone, with its export beside it, gives the export"""
+        fn = write_binary_rxcal(tmp_path / "10128_603C2E00.rxcal", BEFORE)
+        export = write_rxcal(tmp_path / "10128_603C2E00.rxcal.json", BEFORE)
+        client = PhoenixClient(tmp_path, receiver_calibration_dict=fn)
+        assert client.receiver_calibration_dict == {"10128": export}
 
 
 class TestNoCalibrations:

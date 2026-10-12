@@ -74,6 +74,10 @@ class PhoenixClient(ClientBase):
     def receiver_calibration_dict(self, value: dict | str | Path) -> None:
         """Set receiver calibration dictionary from dict or path.
 
+        A binary receiver calibration (.rxcal) is not read: a folder is
+        searched for the JSON exports (.rxcal.json), and a binary file given
+        on its own is replaced by its export beside it.
+
         Parameters
         ----------
         value : dict or str or Path
@@ -83,6 +87,8 @@ class PhoenixClient(ClientBase):
         ------
         TypeError
             If value is not a dict, str, or Path.
+        ValueError
+            If a receiver has binary calibrations only.
 
         Examples
         --------
@@ -108,6 +114,8 @@ class PhoenixClient(ClientBase):
                 self._refuse_binary_receiver_calibrations(receiver_path)
             elif receiver_path.is_file():
                 self._receiver_calibration_dict = {}
+                if receiver_path.suffix.lower() == ".rxcal":
+                    receiver_path = self._get_receiver_export(receiver_path)
                 key = receiver_path.stem.split(".")[0].split("_")[0]
                 self._receiver_calibration_dict[key] = receiver_path
         elif value is None:
@@ -228,14 +236,58 @@ class PhoenixClient(ClientBase):
                 exports = ", ".join(f"{fn.name}.json" for fn in files)
                 missing.append(f"receiver {key} has {names} and no {exports}")
         if missing:
-            msg = (
-                f"{folder}: {'; '.join(missing)}. mt-io does not read a binary "
-                "receiver calibration, which lacks the low-frequency curve and "
-                "the phase delay that EMpower adds on export; export it from "
-                "EMpower as JSON (.rxcal.json) and put that in the folder."
-            )
-            self.logger.error(msg)
-            raise ValueError(msg)
+            self._raise_binary_receiver(folder, missing)
+
+    def _get_receiver_export(self, fn: Path) -> Path:
+        """The JSON export beside a binary receiver calibration.
+
+        Parameters
+        ----------
+        fn : Path
+            A binary receiver calibration (.rxcal).
+
+        Returns
+        -------
+        Path
+            Its EMpower export, the same name with .json added.
+
+        Raises
+        ------
+        ValueError
+            If the export is not beside it.
+        """
+        export = fn.with_name(f"{fn.name}.json")
+        if export.exists():
+            self.logger.info(f"Using {export.name}, the EMpower export of {fn.name}")
+            return export
+        key = fn.stem.split(".")[0].split("_")[0]
+        self._raise_binary_receiver(
+            fn.parent, [f"receiver {key} has {fn.name} and no {export.name}"]
+        )
+
+    def _raise_binary_receiver(self, folder: Path, missing: list[str]) -> None:
+        """Raise for receivers that have binary calibrations only.
+
+        Parameters
+        ----------
+        folder : Path
+            The folder of the binary calibrations.
+        missing : list of str
+            For each receiver, its binary files and the exports missing.
+
+        Raises
+        ------
+        ValueError
+            Always, naming the files and the reason.
+        """
+        msg = (
+            f"{folder}: {'; '.join(missing)}. mt-io does not read a binary "
+            "receiver calibration, which lacks the low-frequency curve and "
+            "the phase delay that EMpower adds on export; export it from "
+            "EMpower as JSON (.rxcal.json) and put that in the folder."
+        )
+        self.logger.error(msg)
+        raise ValueError(msg)
 
     def _nearest_calibration(self, serial: str, candidates: list, start: MTime):
         """The calibration of `serial` dated nearest before `start`.
