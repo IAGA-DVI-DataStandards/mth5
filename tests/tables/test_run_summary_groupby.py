@@ -1,5 +1,6 @@
 """to_run_summary builds the run summary without a loop over the groups."""
 
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -9,7 +10,7 @@ from mt_metadata.transfer_functions import (
 )
 from pandas.api.typing import DataFrameGroupBy
 
-from mth5 import RUN_SUMMARY_COLUMNS
+from mth5 import CHANNEL_DTYPE, RUN_SUMMARY_COLUMNS
 from mth5.mth5 import MTH5
 from mth5.tables.channel_table import ChannelSummaryTable
 from mth5.utils.helpers import close_open_files
@@ -181,3 +182,17 @@ class TestRunSummaryColumns:
         df = channel_rows(**columns)
         result = table_of(df).to_run_summary()
         pd.testing.assert_frame_equal(result, run_summary_by_loop(df), check_exact=True)
+
+
+class TestEmptyRunSummary:
+    """An empty channel summary gives an empty run summary."""
+
+    def test_empty_channel_summary_gives_empty_run_summary(self, tmp_path):
+        """A channel summary without rows gives a run summary without rows."""
+        with h5py.File(tmp_path / "empty.h5", "w") as h5:
+            dataset = h5.create_dataset(
+                "channel_summary", (0,), maxshape=(None,), dtype=CHANNEL_DTYPE
+            )
+            result = ChannelSummaryTable(dataset).to_run_summary()
+        assert result.empty
+        assert list(result.columns) == RUN_SUMMARY_COLUMNS

@@ -325,7 +325,7 @@ class ChannelSummaryTable(MTH5Table):
 
             row_list.append(row)
 
-        run_summary_df = pd.DataFrame(data=row_list)
+        run_summary_df = pd.DataFrame(data=row_list, columns=RUN_SUMMARY_COLUMNS)
         if sortby is None:
             sortby = ["station", "start"]
         if sortby:
