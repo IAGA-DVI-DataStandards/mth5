@@ -254,19 +254,61 @@ class ChannelSummaryTable(MTH5Table):
 
         group_by_columns = ["survey", "station", "run"]
         grouper = ch_summary_df.groupby(group_by_columns)
+
+        # put the rows of each run together, runs in the order the groups
+        # iterate and each run's rows in table order
+        group_index = grouper.ngroup().to_numpy()
+        order = np.flatnonzero(group_index >= 0)
+        order = order[np.argsort(group_index[order], kind="stable")]
+        runs_df = ch_summary_df.iloc[order]
+        bounds = np.flatnonzero(np.diff(group_index[order])) + 1
+        firsts = np.concatenate(([0], bounds)) if len(order) else bounds
+
+        # the first row of each run, missing values included, and the
+        # largest n_samples of each run, both by the same group numbers
+        first_df = runs_df.iloc[firsts]
+        n_samples = runs_df.n_samples.groupby(group_index[order]).max()
+        if n_samples.dtype == np.int64:
+            n_samples = n_samples.array
+        else:
+            # take each value as Series.max gives it for this dtype
+            n_samples = [
+                n_samples.iloc[index : index + 1].max()
+                for index in range(len(n_samples))
+            ]
+        components = np.split(runs_df.component.to_numpy(), bounds)
+        has_data = runs_df.has_data.values
+        ends = np.append(bounds, len(order))
+        first_values = [
+            first_df[key].array
+            for key in [
+                "survey",
+                "station",
+                "run",
+                "start",
+                "end",
+                "sample_rate",
+                "run_hdf5_reference",
+                "station_hdf5_reference",
+            ]
+        ]
+
         row_list = []
-        for group_values, group in grouper:
-            # for entry in group.itertuples():
+        for index in range(len(firsts)):
             row = dict([(key, None) for key in RUN_SUMMARY_COLUMNS])
-            row["survey"] = group.survey.iloc[0]
-            row["station"] = group.station.iloc[0]
-            row["run"] = group.run.iloc[0]
-            row["start"] = group.start.iloc[0]
-            row["end"] = group.end.iloc[0]
-            row["sample_rate"] = group.sample_rate.iloc[0]
+            (
+                row["survey"],
+                row["station"],
+                row["run"],
+                row["start"],
+                row["end"],
+                row["sample_rate"],
+                row["run_hdf5_reference"],
+                row["station_hdf5_reference"],
+            ) = [values[index] for values in first_values]
             # max
-            row["n_samples"] = group.n_samples.max()
-            channels_list = group.component.to_list()
+            row["n_samples"] = n_samples[index]
+            channels_list = components[index].tolist()
             num_channels = len(channels_list)
             row["input_channels"] = [
                 x for x in channels_list if x in allowed_input_channels
@@ -278,11 +320,8 @@ class ChannelSummaryTable(MTH5Table):
                 zip(channels_list, num_channels * [1.0])
             )
             row["has_data"] = True
-            if False in group.has_data.values:
+            if False in has_data[firsts[index] : ends[index]]:
                 row["has_data"] = False
-
-            row["run_hdf5_reference"] = group.run_hdf5_reference.iloc[0]
-            row["station_hdf5_reference"] = group.station_hdf5_reference.iloc[0]
 
             row_list.append(row)
 
