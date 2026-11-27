@@ -67,11 +67,13 @@ from typing import Any
 
 import mt_metadata.timeseries
 import mt_timeseries.run_ts
+import numpy as np
 import pandas as pd
 from loguru import logger
 from mt_metadata.common.list_dict import ListDict
 from mt_metadata.timeseries import Survey
 from mt_metadata.transfer_functions.tf import Station
+from pandas.api.types import is_datetime64_any_dtype
 
 from mth5.mth5 import MTH5
 from mth5.processing import KERNEL_DATASET_DTYPE, MINI_SUMMARY_COLUMNS
@@ -1067,45 +1069,32 @@ class KernelDataset:
     def restrict_run_intervals_to_simultaneous(self, df: pd.DataFrame) -> None:
         """For each run in local_station_id check if it has overlap with other runs
 
-        There is room for optimization here
-
         Note that you can wind up splitting runs here.  For example, in that case where
         local is running continuously, but remote is intermittent.  Then the local
         run may break into several chunks.
+
+        When start and end are datetime columns that one time unit holds, the
+        overlapping pairs are found with array comparisons, which follow
+        intervals_overlap and overlap, NaT included, and the rows are built from
+        the same values as DataFrame.iterrows gives. Other time columns are
+        compared one pair of rows at a time.
         :rtype: None
         """
         local_df = df[df.station == self.local_station_id]
         remote_df = df[df.station == self.remote_station_id]
-        output_sub_runs = []
-        for i_local, local_row in local_df.iterrows():
-            for i_remote, remote_row in remote_df.iterrows():
-                if intervals_overlap(
-                    local_row.start,
-                    local_row.end,
-                    remote_row.start,
-                    remote_row.end,
-                ):
-                    # print(f"OVERLAP {i_local}, {i_remote}")
-                    olap_start, olap_end = overlap(
-                        local_row.start,
-                        local_row.end,
-                        remote_row.start,
-                        remote_row.end,
-                    )
 
-                    local_sub_run = local_row.copy(deep=True)
-                    remote_sub_run = remote_row.copy(deep=True)
-                    local_sub_run.start = olap_start
-                    local_sub_run.end = olap_end
-                    remote_sub_run.start = olap_start
-                    remote_sub_run.end = olap_end
-                    output_sub_runs.append(local_sub_run)
-                    output_sub_runs.append(remote_sub_run)
-                else:
-                    pass
-                    # print(f"NOVERLAP {i_local}, {i_remote}")
-        new_df = pd.DataFrame(output_sub_runs)
-        new_df = new_df.reset_index(drop=True)
+        times = _comparable_times(df)
+        if times is None:
+            new_df = _overlapping_rows_by_pairs(local_df, remote_df)
+        else:
+            is_local = (df.station == self.local_station_id).to_numpy()
+            is_remote = (df.station == self.remote_station_id).to_numpy()
+            new_df = _overlapping_rows(
+                local_df,
+                remote_df,
+                (times[0][is_local], times[1][is_local]),
+                (times[0][is_remote], times[1][is_remote]),
+            )
 
         if new_df.empty:
             msg = (
@@ -1376,6 +1365,132 @@ def restrict_to_station_list(
     df.drop(df[cond1].index, inplace=True)
     df = df.reset_index(drop=True)
     return df
+
+
+def _comparable_times(df: pd.DataFrame) -> tuple | None:
+    """Start and end as datetime64 arrays in one unit, or None.
+
+    None is returned when the columns are not datetime columns of one time
+    zone or when the finer of their units cannot hold every time, so that
+    the arrays would not compare as the timestamps do.
+    """
+    start, end = df.start, df.end
+    if not (is_datetime64_any_dtype(start) and is_datetime64_any_dtype(end)):
+        return None
+    if str(start.dt.tz) != str(end.dt.tz):
+        return None
+    units = ["s", "ms", "us", "ns"]
+    unit = units[max(units.index(start.dt.unit), units.index(end.dt.unit))]
+    try:
+        start = start.dt.as_unit(unit)
+        end = end.dt.as_unit(unit)
+    except (OverflowError, ValueError):
+        return None
+    if start.dt.tz is not None:
+        start = start.dt.tz_convert(None)
+        end = end.dt.tz_convert(None)
+    return start.to_numpy(), end.to_numpy()
+
+
+def _overlapping_rows(
+    local_df: pd.DataFrame,
+    remote_df: pd.DataFrame,
+    local_times: tuple,
+    remote_times: tuple,
+) -> pd.DataFrame:
+    """The overlapping local and remote rows, found with array comparisons."""
+    local_start, local_end = local_times
+    remote_start, remote_end = remote_times
+
+    # pairs in the order of the loop over local rows, then remote rows;
+    # compared in blocks of local rows to bound the memory used
+    i_local, i_remote = [], []
+    block = max(1, 2**20 // max(1, len(remote_df)))
+    for first in range(0, len(local_df), block):
+        start1 = local_start[first : first + block, None]
+        end1 = local_end[first : first + block, None]
+        olap = ((start1 <= remote_start) & (remote_start <= end1)) | (
+            (remote_start <= start1) & (start1 <= remote_end)
+        )
+        rows, columns = np.nonzero(olap)
+        i_local.append(rows + first)
+        i_remote.append(columns)
+    if not i_local or not sum(len(rows) for rows in i_local):
+        return pd.DataFrame()
+    i_local = np.concatenate(i_local)
+    i_remote = np.concatenate(i_remote)
+
+    # the branches of overlap, taken in its order
+    t1_start, t1_end = local_start[i_local], local_end[i_local]
+    t2_start, t2_end = remote_start[i_remote], remote_end[i_remote]
+    branch_1 = (t1_start <= t2_start) & (t2_start <= t2_end) & (t2_end <= t1_end)
+    branch_2 = (t1_start <= t2_start) & (t2_start <= t1_end)
+    branch_3 = (t1_start <= t2_end) & (t2_end <= t1_end)
+    branch_4 = (t2_start <= t1_start) & (t1_start <= t1_end) & (t1_end <= t2_end)
+
+    columns = local_df.columns
+    local_values = local_df.values[i_local]
+    remote_values = remote_df.values[i_remote]
+    i_start = columns.get_loc("start")
+    i_end = columns.get_loc("end")
+    olap_start = np.where(
+        branch_1 | branch_2,
+        remote_values[:, i_start],
+        np.where(branch_3 | branch_4, local_values[:, i_start], None),
+    )
+    olap_end = np.where(
+        branch_1,
+        remote_values[:, i_end],
+        np.where(
+            branch_2,
+            local_values[:, i_end],
+            np.where(
+                branch_3,
+                remote_values[:, i_end],
+                np.where(branch_4, local_values[:, i_end], None),
+            ),
+        ),
+    )
+
+    sub_runs = np.empty((2 * len(i_local), len(columns)), dtype=object)
+    sub_runs[0::2] = local_values
+    sub_runs[1::2] = remote_values
+    for i_column, values in [(i_start, olap_start), (i_end, olap_end)]:
+        sub_runs[0::2, i_column] = values
+        sub_runs[1::2, i_column] = values
+    return pd.DataFrame(sub_runs.tolist(), columns=columns)
+
+
+def _overlapping_rows_by_pairs(
+    local_df: pd.DataFrame, remote_df: pd.DataFrame
+) -> pd.DataFrame:
+    """The overlapping local and remote rows, one pair of rows at a time."""
+    output_sub_runs = []
+    for i_local, local_row in local_df.iterrows():
+        for i_remote, remote_row in remote_df.iterrows():
+            if intervals_overlap(
+                local_row.start,
+                local_row.end,
+                remote_row.start,
+                remote_row.end,
+            ):
+                olap_start, olap_end = overlap(
+                    local_row.start,
+                    local_row.end,
+                    remote_row.start,
+                    remote_row.end,
+                )
+
+                local_sub_run = local_row.copy(deep=True)
+                remote_sub_run = remote_row.copy(deep=True)
+                local_sub_run.start = olap_start
+                local_sub_run.end = olap_end
+                remote_sub_run.start = olap_start
+                remote_sub_run.end = olap_end
+                output_sub_runs.append(local_sub_run)
+                output_sub_runs.append(remote_sub_run)
+    new_df = pd.DataFrame(output_sub_runs)
+    return new_df.reset_index(drop=True)
 
 
 def intervals_overlap(
