@@ -300,15 +300,38 @@ class StationGroup(BaseGroup):
             self.read_metadata()
             self._has_read_metadata = True
 
+        # add the runs without updating the station each time, and update it
+        # once at the end; a station that holds no run yet takes its first
+        # run with an update, since its channels_recorded is then checked
+        # against that run alone. The ids held and listed are kept in sets,
+        # as runs.keys() makes a new list on each call and run_list is a list.
+        held = set(self._metadata.runs.keys())
+        listed = set(self._metadata.run_list)
+        update_pending = False
         for key in self.groups_list:
             if key.lower() in [name.lower() for name in self._default_subgroup_names]:
                 continue
             try:
                 key_group = self.get_run(key)
                 if key_group.metadata.mth5_type.lower() in ["run"]:
-                    self._metadata.add_run(key_group.metadata)
+                    run_metadata = key_group.metadata
+                    update = len(self._metadata.runs) == 0
+                    if run_metadata.id in held and run_metadata.id not in listed:
+                        # a run added earlier in this loop has the same id;
+                        # has_run looks in run_list, so bring it up to date
+                        # for the run to be updated rather than replaced
+                        self._metadata.update_run_list()
+                        listed = set(self._metadata.run_list)
+                    self._metadata.add_run(run_metadata, update=update)
+                    held.add(run_metadata.id)
+                    if update:
+                        listed = set(self._metadata.run_list)
+                    else:
+                        update_pending = True
             except MTH5Error:
                 self.logger.warning(f"Could not find run {key}")
+        if update_pending:
+            self._metadata.update_all()
         return self._metadata
 
     @property
