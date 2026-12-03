@@ -2,8 +2,9 @@
 
 The station is written here in the MTU-5C layout: a 128 byte header and a
 td_150 file of float32 samples for E1 and H1, with a recmeta.json, and the
-calibrations beside it: a receiver calibration (rxcal.json) of flat bands
-and a coil calibration (scal.json, or the binary scal) of a flat gain.
+calibrations beside it: a receiver calibration (rxcal.json of flat bands,
+or the binary rxcal) and a coil calibration (scal.json, or the binary scal)
+of a flat gain.
 """
 
 import json
@@ -11,6 +12,7 @@ import struct
 
 import numpy as np
 import pytest
+from mt_io.phoenix.readers import PhoenixCalibration
 from mt_metadata.common.mttime import MTime
 
 from mth5.clients.phoenix import PhoenixClient
@@ -126,8 +128,28 @@ def write_binary_scal(
     return path
 
 
+# recorded frequencies of each band of a binary receiver calibration, and the
+# (corner frequency, Q) of the lowpass section of its response
+RX_BANDS = [
+    ([10240.0, 9600.0, 9216.0, 8192.0, 6400.0, 4096.0, 2048.0, 1024.0], 10100.0, 1.0),
+    ([2048.0, 1024.0, 768.0, 512.0, 225.0, 110.0], 990.0, 0.6),
+    ([225.0, 110.0, 90.0, 60.0, 24.0, 15.0], 101.0, 0.58),
+    ([15.0, 10.0, 7.8, 2.0, 0.5, 0.2], 9.5, 0.7),
+]
+
+
+def rx_section(freq, corner, q):
+    """Response of a second-order lowpass of `corner` and `q`."""
+    ratio = freq / corner
+    return 1 / (1 + 1j * ratio / q - ratio**2)
+
+
 def write_binary_rxcal(path, stamp, generation=0x06):
-    """A binary receiver calibration of 10128 dated `stamp`, E1 and H1."""
+    """A binary receiver calibration of 10128 dated `stamp`, E1 and H1.
+
+    Each band records a lowpass of the form mt-io computes below the band,
+    with the delay EMpower takes out on export, so that mt-io reads it.
+    """
     header = bytearray(256)
     header[0:4] = bytes([0x06, generation, 0x00, 0x01])
     struct.pack_into("<I", header, 4, stamp)
@@ -139,13 +161,19 @@ def write_binary_rxcal(path, stamp, generation=0x06):
         block[30:32] = tag
         block[71] = 4
         blocks += bytes(block)
-        for index, max_freq in enumerate((10240.0, 2048.0, 225.0, 15.0)):
-            freq = np.logspace(np.log10(max_freq), np.log10(max_freq) - 1, 10)
+        for index, (freq, corner, q) in enumerate(RX_BANDS):
+            freq = np.array(freq)
+            response = rx_section(freq, corner, q) / (1 + 1j * freq / 9665.09)
+            if index > 0:
+                response *= rx_section(freq, *RX_BANDS[0][1:])
+            response *= np.exp(2j * np.pi * freq * 22.0 / 15000.0)
             band = bytearray(12)
             band[0] = index
             band[11] = len(freq)
             blocks += bytes(band)
-            blocks += b"".join(struct.pack("<3f20x", f, 1.0, 0.0) for f in freq)
+            blocks += b"".join(
+                struct.pack("<3f20x", f, r.real, r.imag) for f, r in zip(freq, response)
+            )
     path.write_bytes(bytes(header) + blocks)
     return path
 
@@ -313,16 +341,13 @@ class TestCalibrationByDate:
 
 
 class TestBinaryCalibrations:
-    def test_binary_files_only(self, tmp_path):
-        """A folder of binary rxcal files only raises, naming them"""
+    def test_binary_receiver_files_only(self, tmp_path):
+        """A folder of binary rxcal files only gives them as the calibrations"""
         cal = tmp_path / "binary"
         cal.mkdir()
-        (cal / "10128_5F5E1000.rxcal").write_bytes(
-            b"\x06\x06\x00\x01" + bytes(range(128, 256))
-        )
-        with pytest.raises(ValueError, match="JSON") as error:
-            PhoenixClient(tmp_path, receiver_calibration_dict=cal)
-        assert "10128_5F5E1000.rxcal" in str(error.value)
+        fn = write_binary_rxcal(cal / "10128_603C2E00.rxcal", BEFORE)
+        client = PhoenixClient(tmp_path, receiver_calibration_dict=cal)
+        assert client.receiver_calibration_dict == {"10128": fn}
 
     def test_json_beside_binary(self, survey, tmp_path):
         """Binary files beside their JSON exports are left to the exports"""
@@ -372,14 +397,15 @@ class TestBinaryCoilCalibrations:
         assert h1 == pytest.approx(COIL_GAIN * 1e-3, rel=1e-6)
 
     def test_receiver_with_binary_only(self, survey, tmp_path):
-        """A receiver with a binary rxcal only raises, naming it and the JSON"""
+        """A receiver with a binary rxcal only is given that file"""
         data, cal = survey
-        (cal / "10002_5F5E1000.rxcal").write_bytes(
-            b"\x06\x06\x00\x01" + bytes(range(128, 256))
+        fn = write_binary_rxcal(cal / "10002_603C2E00.rxcal", BEFORE)
+        client = PhoenixClient(data, receiver_calibration_dict=cal)
+        assert client.receiver_calibration_dict["10002"] == fn
+        assert (
+            client.receiver_calibration_dict["10128"]
+            == cal / "10128_603C2E00.rxcal.json"
         )
-        with pytest.raises(ValueError, match="receiver 10002") as error:
-            PhoenixClient(data, receiver_calibration_dict=cal)
-        assert "10002_5F5E1000.rxcal.json" in str(error.value)
 
 
 class TestCoilGenerations:
@@ -415,14 +441,11 @@ class TestCoilGenerations:
 
 class TestBinaryReceiverFile:
     @pytest.mark.parametrize("generation", [0x05, 0x07], ids=["05", "07"])
-    def test_binary_receiver_file_refused(self, tmp_path, generation):
-        """A binary rxcal given alone, with no export, raises the receiver message"""
+    def test_binary_receiver_file_read(self, tmp_path, generation):
+        """A binary rxcal given alone, with no export, is the calibration"""
         fn = write_binary_rxcal(tmp_path / "10128_603C2E00.rxcal", BEFORE, generation)
-        with pytest.raises(ValueError, match="receiver 10128") as error:
-            PhoenixClient(tmp_path, receiver_calibration_dict=fn)
-        assert "10128_603C2E00.rxcal.json" in str(error.value)
-        assert "low-frequency curve" in str(error.value)
-        assert "coil" not in str(error.value)
+        client = PhoenixClient(tmp_path, receiver_calibration_dict=fn)
+        assert client.receiver_calibration_dict == {"10128": fn}
 
     def test_binary_receiver_file_left_to_its_export(self, tmp_path):
         """A binary rxcal given alone, with its export beside it, gives the export"""
@@ -430,6 +453,50 @@ class TestBinaryReceiverFile:
         export = write_rxcal(tmp_path / "10128_603C2E00.rxcal.json", BEFORE)
         client = PhoenixClient(tmp_path, receiver_calibration_dict=fn)
         assert client.receiver_calibration_dict == {"10128": export}
+
+
+class TestBinaryReceiverCalibrations:
+    def test_binary_receiver_calibrates(self, tmp_path):
+        """A binary rxcal gives the archived lowpass, and e1 calibrates to mV/km"""
+        station = write_station(tmp_path / "data" / "10128_2021-04-27-032436")
+        cal = tmp_path / "cal"
+        cal.mkdir()
+        rxcal = write_binary_rxcal(cal / "10128_603C2E00.rxcal", BEFORE)
+        write_scal(cal / f"{COIL}_603C2E00.scal.json", BEFORE)
+        expected = PhoenixCalibration(rxcal).e1[10000]
+        h5_path = build(station.parent, cal, tmp_path)
+        try:
+            with MTH5() as m:
+                m.open_mth5(h5_path, "r")
+                e1 = m.get_channel("MT001", "sr150_0001", "e1", survey="TEST")
+                lowpass = [
+                    f
+                    for f in e1.channel_response.filters_list
+                    if f.name == expected.name
+                ]
+                assert len(lowpass) == 1
+                assert np.allclose(lowpass[0].frequencies, expected.frequencies)
+                assert np.allclose(lowpass[0].amplitudes, expected.amplitudes)
+                assert np.allclose(lowpass[0].phases, expected.phases)
+                ch = e1.to_channel_ts()
+                calibrated = ch.remove_instrument_response()
+                assert calibrated.channel_metadata.units == "milliVolt per kilometer"
+                ratio = calibrated.ts.std() / ch.ts.std()
+                assert ratio == pytest.approx(1 / (DIPOLE / 1000 * 1e-3), rel=1e-3)
+        finally:
+            close_open_files()
+
+    def test_binary_receiver_chosen_by_date(self, survey, tmp_path):
+        """A binary rxcal dated before the recording is taken over a later JSON"""
+        data, cal = survey
+        (cal / "10128_603C2E00.rxcal.json").unlink()
+        write_binary_rxcal(cal / "10128_603C2E00.rxcal", BEFORE)
+        write_rxcal(cal / "10128_60AD9080.rxcal.json", AFTER, gain=2.0)
+        try:
+            e1, _ = chain_gains(build(data, cal, tmp_path))
+        finally:
+            close_open_files()
+        assert e1 == pytest.approx(DIPOLE / 1000 * 1e-3, rel=1e-4)
 
 
 def build_logged(station, cal, tmp_path):
