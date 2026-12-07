@@ -16,7 +16,6 @@ import numpy as np
 import xarray as xr
 from loguru import logger
 from mt_metadata.features import FeatureDecimationChannel
-from mt_metadata.processing.prewhitening import Prewhitening, PrewhiteningTypeEnum
 from mt_timeseries.ts_helpers import make_dt_coordinates
 
 from mth5.helpers import (
@@ -130,12 +129,6 @@ class FeatureChannelDataset:
         # if the input data set already has filled attributes, namely if the
         # channel data already exists then read them in with our writing back
         if "mth5_type" in list(self.hdf5_dataset.attrs.keys()):
-            if any(
-                str(key).startswith("prewhitening.") for key in self.hdf5_dataset.attrs
-            ):
-                self.metadata.prewhitening = Prewhitening(
-                    type=PrewhiteningTypeEnum.none
-                )
             self.metadata.from_dict(
                 {self.hdf5_dataset.attrs["mth5_type"]: dict(self.hdf5_dataset.attrs)}
             )
@@ -150,10 +143,6 @@ class FeatureChannelDataset:
                 self.logger.error(msg)
                 raise MTH5Error(msg)
             # load from dict because of the extra attributes for MTH5
-            if dataset_metadata.prewhitening is not None:
-                self.metadata.prewhitening = Prewhitening(
-                    type=PrewhiteningTypeEnum.none
-                )
             self.metadata.from_dict(dataset_metadata.to_dict())
             self.metadata.hdf5_reference = self.hdf5_dataset.ref
             self.metadata.mth5_type = self._class_name
@@ -224,11 +213,7 @@ class FeatureChannelDataset:
 
     def _metadata_needs_write(self) -> bool:
         """Return True when metadata differs from existing dataset attrs."""
-        expected_attrs = self._metadata_dict()
-        if self.metadata.prewhitening is None and any(
-            str(key).startswith("prewhitening.") for key in self.hdf5_dataset.attrs
-        ):
-            return True
+        expected_attrs = self.metadata.to_dict()[self.metadata._class_name.lower()]
 
         for key, value in expected_attrs.items():
             expected_value = to_numpy_type(value)
@@ -239,17 +224,6 @@ class FeatureChannelDataset:
                 return True
 
         return False
-
-    def _metadata_dict(self) -> dict[str, Any]:
-        """Return metadata attributes, omitting an unset nested prewhitening."""
-        metadata = self.metadata.to_dict()[self.metadata._class_name.lower()]
-        if self.metadata.prewhitening is None:
-            metadata = {
-                key: value
-                for key, value in metadata.items()
-                if not str(key).startswith("prewhitening.")
-            }
-        return metadata
 
     def read_metadata(self) -> None:
         """
@@ -291,12 +265,7 @@ class FeatureChannelDataset:
         if not self._can_write():
             return
 
-        if self.metadata.prewhitening is None:
-            for key in list(self.hdf5_dataset.attrs):
-                if str(key).startswith("prewhitening."):
-                    del self.hdf5_dataset.attrs[key]
-
-        meta_dict = self._metadata_dict()
+        meta_dict = self.metadata.to_dict()[self.metadata._class_name.lower()]
         for key, value in meta_dict.items():
             value = to_numpy_type(value)
             if key in self.hdf5_dataset.attrs:
