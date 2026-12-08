@@ -32,8 +32,8 @@ dependencies = [
     "pyyaml",
     "scipy",
     "statsmodels",
-    "mt_metadata>=1.0.17",
-    "mt_timeseries>=0.0.2",
+    "mt_metadata>=1.0.18",
+    "mt_timeseries>=0.0.4",
     "mt-io>=0.0.3",
 ]
 

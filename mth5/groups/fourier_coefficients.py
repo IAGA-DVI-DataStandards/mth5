@@ -24,10 +24,12 @@ import mt_metadata.processing.fourier_coefficients as fc
 import numpy as np
 import pandas as pd
 import xarray as xr
+from mt_metadata.processing.prewhitening import Prewhitening
 
 from mth5.groups import BaseGroup, FCChannelDataset
 from mth5.helpers import validate_name
 from mth5.utils.exceptions import MTH5Error
+
 
 # from mth5.groups import FCGroup
 
@@ -462,6 +464,10 @@ class FCDecimationGroup(BaseGroup):
         """Copy fitted prewhitening metadata from a Fourier data array."""
         result = data_array.attrs.get("prewhitening")
         if result is None:
+            return
+
+        if "type" in result:
+            channel_metadata.prewhitening = Prewhitening.model_validate(result)
             return
 
         channel_metadata.prewhitening_type = data_array.attrs["prewhitening_type"]
@@ -1183,10 +1189,10 @@ class FCGroup(BaseGroup):
             for fc_decimation_id in pre_existing_fc_decimation_ids_to_check:
                 fc_dec_group = self.get_decimation_level(fc_decimation_id)
                 fc_decimation = fc_dec_group.metadata
-                levels_present[i] = (
-                    aurora_decimation_level.is_consistent_with_archived_fc_parameters(
-                        fc_decimation=fc_decimation, remote=remote
-                    )
+                levels_present[
+                    i
+                ] = aurora_decimation_level.is_consistent_with_archived_fc_parameters(
+                    fc_decimation=fc_decimation, remote=remote
                 )
                 if levels_present[i]:
                     pre_existing_fc_decimation_ids_to_check.remove(
