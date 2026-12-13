@@ -75,6 +75,14 @@ from mth5.tables import ChannelSummaryTable, FCSummaryTable, TFSummaryTable
 from mth5.utils.exceptions import MTH5Error
 
 
+# Lower and upper bound of the HDF5 file format h5py writes.  A lower bound of
+# "v110" gives the superblock SWMR needs and keeps every object in a form
+# HDF5 1.10 and later can read.  A lower bound of "latest" follows the
+# installed HDF5 library, and files written with a new release cannot be read
+# with an older one.
+DEFAULT_LIBVER = ("v110", "latest")
+
+
 # =============================================================================
 # MT HDF5 file
 # =============================================================================
@@ -667,7 +675,7 @@ class MTH5:
             - **Writer**: Use mode='a' or 'r+' on existing file. SWMR activated after opening.
             - **Reader**: Use mode='r' with swmr=True. Multiple readers can access simultaneously.
             - **File must exist**: Cannot create new files in SWMR mode.
-            - **Requires libver='latest'**: Automatically set when swmr=True.
+            - **Requires a libver lower bound of 'v110'**: Automatically set when swmr=True.
             - **Writer restrictions**: Once activated, writer cannot delete/restructure, only append.
             - **Flushing**: Writer should regularly flush for readers to see updates.
 
@@ -686,8 +694,9 @@ class MTH5:
                 mth5_reader.close_mth5()
 
         **kwargs
-            Additional arguments passed to h5py.File(). Note that `libver='latest'`
-            is set by default for forward compatibility and SWMR support. You can
+            Additional arguments passed to h5py.File(). Note that
+            `libver=('v110', 'latest')` is set by default for SWMR support and
+            so that files can be read with older HDF5 libraries. You can
             override this by explicitly passing a different libver value.
 
         Returns
@@ -730,14 +739,16 @@ class MTH5:
         Notes
         -----
         **Default File Format**: As of MTH5 (with SWMR support), all files are created
-        with `libver='latest'` by default, using HDF5 file format version 3. This ensures:
+        with `libver=('v110', 'latest')` by default, using HDF5 file format version 3.
+        This ensures:
 
         - Compatibility with SWMR (Single Writer Multiple Reader) mode
-        - Support for modern HDF5 features
-        - Forward compatibility with future enhancements
+        - Files that do not depend on the HDF5 version they were written with
 
-        Files created with `libver='latest'` are readable by h5py 2.10+ (2019) and
+        Files created with the default are readable by h5py 2.10+ (2019) and
         HDF5 1.10.0+ (2016). To use an older format, explicitly pass `libver='earliest'`.
+        Passing `libver='latest'` writes the newest format of the installed HDF5
+        library, which older HDF5 libraries may not be able to read.
 
         **SWMR Mode**: SWMR mode allows one writer and multiple readers to access the same HDF5 file
         concurrently. This is useful for real-time data collection scenarios where
@@ -747,18 +758,19 @@ class MTH5:
         restructure existing objects. Readers see a consistent view of the file
         and can access new data as it's flushed by the writer.
         """
-        # Set libver='latest' as default for forward compatibility and SWMR support
+        # Set the default libver for SWMR support and for files that older
+        # HDF5 libraries can read.
         # Users can still override by explicitly passing a different libver
         if "libver" not in kwargs:
-            kwargs["libver"] = "latest"
+            kwargs["libver"] = DEFAULT_LIBVER
 
         # Handle SWMR mode configuration
         swmr = kwargs.get("swmr", single_writer_multiple_reader)
 
         # Validate SWMR usage
         if swmr:
-            # SWMR requires libver='latest' - ensure it's set even if user tried to override
-            kwargs["libver"] = "latest"
+            # SWMR requires a libver lower bound of 'v110' - ensure it's set even if user tried to override
+            kwargs["libver"] = DEFAULT_LIBVER
 
             # Check mode compatibility
             if mode in ["w", "w-", "x"]:
@@ -820,7 +832,7 @@ class MTH5:
                         msg = (
                             f"Failed to activate SWMR writer mode: {e}. "
                             "Ensure no dataset/group handles are open and file was "
-                            "created with libver='latest'."
+                            "created with a libver lower bound of 'v110' or later."
                         )
                         self.logger.error(msg)
                         raise MTH5Error(msg)
@@ -846,8 +858,8 @@ class MTH5:
                 raise MTH5Error(msg)
 
             if mode in ["a", "w", "w-", "x"]:
-                # If creating a file that might be used with SWMR later,
-                # use libver='latest' if specified in kwargs
+                # A file created here can be used with SWMR later unless
+                # a libver with a lower bound before 'v110' was passed
                 self._initialize_file(mode=mode, **kwargs)
             else:
                 msg = f"Cannot open new file in mode {mode} "
