@@ -56,6 +56,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import h5py
 import numpy as np
 import pytest
 
@@ -473,7 +474,7 @@ class TestSWMREdgeCases:
         mth5.close_mth5()
 
     def test_swmr_libver_automatically_set(self, basic_mth5_file):
-        """Test that libver='latest' is automatically set for SWMR."""
+        """Test that a libver that supports SWMR is automatically set."""
         mth5 = MTH5()
         mth5.open_mth5(basic_mth5_file, mode="a", single_writer_multiple_reader=True)
 
@@ -690,6 +691,68 @@ class TestSWMRPerformance:
 
         # Should complete in reasonable time (< 5 seconds for 10 flushes)
         assert elapsed < 5.0
+
+        mth5.close_mth5()
+
+
+class TestDefaultLibver:
+    """Test the HDF5 format bounds that open_mth5 passes to h5py."""
+
+    @staticmethod
+    def _libver_bounds(mth5):
+        """Return the (low, high) format bounds of the open file."""
+        h5_file = mth5.surveys_group.hdf5_group.file
+        return h5_file.id.get_access_plist().get_libver_bounds()
+
+    def test_default_low_bound_is_v110(self, unique_test_file):
+        """Test that a new file is written from the 'v110' format, not the newest."""
+        mth5 = MTH5(file_version="0.2.0")
+        mth5.open_mth5(unique_test_file, mode="w")
+
+        low, high = self._libver_bounds(mth5)
+
+        assert low == h5py.h5f.LIBVER_V110
+        assert high == h5py.h5f.LIBVER_LATEST
+
+        mth5.close_mth5()
+
+    def test_default_low_bound_on_existing_file(self, basic_mth5_file):
+        """Test that appending to a file also writes from the 'v110' format."""
+        mth5 = MTH5()
+        mth5.open_mth5(basic_mth5_file, mode="a")
+
+        low, _ = self._libver_bounds(mth5)
+
+        assert low == h5py.h5f.LIBVER_V110
+
+        mth5.close_mth5()
+
+    def test_explicit_libver_is_kept(self, unique_test_file):
+        """Test that a libver passed by the caller is not replaced."""
+        mth5 = MTH5(file_version="0.2.0")
+        mth5.open_mth5(unique_test_file, mode="w", libver="earliest")
+
+        low, _ = self._libver_bounds(mth5)
+
+        assert low == h5py.h5f.LIBVER_EARLIEST
+
+        mth5.close_mth5()
+
+    def test_file_created_with_default_supports_swmr(self, unique_test_file):
+        """Test that a file created without a libver can be opened as SWMR writer."""
+        mth5 = MTH5(file_version="0.2.0")
+        mth5.open_mth5(unique_test_file, mode="w")
+        mth5.add_survey("test_survey")
+        station = mth5.add_station("STA001", survey="test_survey")
+        run = station.add_run("run_001")
+        data = np.random.randn(1000)
+        run.add_channel("Ex", "electric", data, channel_dtype="float32")
+        mth5.close_mth5()
+
+        mth5 = MTH5()
+        mth5.open_mth5(unique_test_file, mode="a", single_writer_multiple_reader=True)
+
+        assert mth5.is_swmr_mode() is True
 
         mth5.close_mth5()
 
