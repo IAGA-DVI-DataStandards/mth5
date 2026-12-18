@@ -617,19 +617,17 @@ class TestPhoenixClientMTH5Creation:
             "RX001": "/path/to/rx001.json"
         }
 
-        # Replace collection with mock
+        # Replace collection with mock; the row's coil is SENSOR001
+        station_metadata = mock_phoenix_collection.metadata_dict["station1"]
+        station_metadata.hx_metadata.sensor.id = "SENSOR001"
         basic_phoenix_client.collection = mock_phoenix_collection
 
         # Test method
         result = basic_phoenix_client.make_mth5_from_phoenix()
 
-        # Verify coil calibration was applied
-        # The code calls add_filter() method and appends to filters_list
-        mock_ch_ts.channel_metadata.add_filter.assert_called_once()
-        # no longer called because the setter for sensor_calibration_dict should handle this now, not make_mth5_from_phoenix
-        # mock_ch_ts.channel_response.filters_list.append.assert_called_once_with(
-        #     mock_cal.h1
-        # )
+        # The coil calibration goes to the reader, which puts the coil
+        # stage at the head of the chain
+        assert mock_read_file.call_args.kwargs["scal_fn"] is mock_cal
 
     @patch("mth5.clients.phoenix.read_file")
     @patch("mth5.clients.phoenix.MTH5")
