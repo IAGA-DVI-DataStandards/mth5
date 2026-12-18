@@ -9,6 +9,7 @@ of a flat gain.
 
 import json
 import struct
+import time
 
 import numpy as np
 import pytest
@@ -25,13 +26,13 @@ COIL_GAIN = 25.0
 DIPOLE = 100.0
 
 
-def header(channel, electric):
+def header(channel, electric, recording_id=RECORDING_ID):
     """A 128 byte td_150 header of `channel`, file sequence 1."""
     head = bytearray(128)
     struct.pack_into("<BBH", head, 0, 2, 2, 128)
     head[4:12] = b"MTU-5C\x00\x00"
     head[12:20] = b"10128\x00\x00\x00"
-    struct.pack_into("<IBIH", head, 20, RECORDING_ID, channel, 1, 360)
+    struct.pack_into("<IBIH", head, 20, recording_id, channel, 1, 360)
     head[52] = 0x08 if electric else 0x00
     struct.pack_into("<HbBIH", head, 59, 150, 0, 4, 64, 0)
     struct.pack_into("<fff", head, 71, 20.0, 10.0, 30.0)
@@ -178,18 +179,21 @@ def write_binary_rxcal(path, stamp, generation=0x06):
     return path
 
 
-def write_station(folder, coil_model="MTC-150"):
-    """A station of an E1 and an H1 td_150 file."""
+def write_station(
+    folder, coil_model="MTC-150", recording_id=RECORDING_ID, station="MT001"
+):
+    """A station of an E1 and an H1 td_150 file, recorded from `recording_id`."""
     common = {"ga": 1, "lp": 10000, "sampleRate": 150}
+    start = MTime(time_stamp=recording_id)
     recmeta = {
         "instid": "10128",
-        "start": "2021-04-27T03:24:36+00:00",
-        "stop": "2021-04-27T04:24:36+00:00",
+        "start": start.isoformat(),
+        "stop": (start + 3600).isoformat(),
         "receiver_commercial_name": "MTU-5C",
         "receiver_model": "RMT03",
         "motherboard": {"mb_fw_ver": "1"},
         "layout": {
-            "Station_Name": "MT001",
+            "Station_Name": station,
             "Survey_Name": "TEST",
             "Company_Name": "",
             "Notes": "",
@@ -213,9 +217,9 @@ def write_station(folder, coil_model="MTC-150"):
     (folder / "recmeta.json").write_text(json.dumps(recmeta))
     for channel, electric in ((0, True), (1, False)):
         (folder / str(channel)).mkdir()
-        stem = f"10128_{RECORDING_ID:08X}_{channel}_00000001.td_150"
+        stem = f"10128_{recording_id:08X}_{channel}_00000001.td_150"
         (folder / str(channel) / stem).write_bytes(
-            header(channel, electric) + samples().tobytes()
+            header(channel, electric, recording_id) + samples().tobytes()
         )
     return folder
 
@@ -553,6 +557,173 @@ class TestCoilModel:
         finally:
             close_open_files()
         assert not any("MTC-155" in m for m in messages)
+
+
+# a second station on the same receiver and coil, recorded after AFTER
+LATER_RECORDING_ID = 1623295476
+
+
+def two_stations(tmp_path):
+    """Two stations of one survey, either side of AFTER; the data folder."""
+    write_station(tmp_path / "data" / "10128_2021-04-27-032436")
+    write_station(
+        tmp_path / "data" / "10128_2021-06-10-032436",
+        recording_id=LATER_RECORDING_ID,
+        station="MT002",
+    )
+    return tmp_path / "data"
+
+
+def archived_stage(h5_path, station, component, part):
+    """The archived stage of a channel whose name holds `part`.
+
+    Also checks that the channel metadata names the stages of the response.
+    """
+    with MTH5() as m:
+        m.open_mth5(h5_path, "r")
+        ch = m.get_channel(station, "sr150_0001", component, survey="TEST")
+        response = ch.channel_response
+        assert [f.name for f in ch.metadata.filters] == response.names
+        stages = [f for f in response.filters_list if part in f.name]
+        assert len(stages) == 1
+        return stages[0]
+
+
+def dated(stamp):
+    """What a calibration made at `stamp` adds to a stage name, in UTC."""
+    return time.strftime("_%Y%m%d_%H%M%S", time.gmtime(stamp))
+
+
+class TestStageNamesByDate:
+    def test_coil_of_two_stations(self, tmp_path):
+        """Two stations on one coil each read back the coil calibration chosen"""
+        data = two_stations(tmp_path)
+        cal = tmp_path / "cal"
+        cal.mkdir()
+        write_rxcal(cal / "10128_603C2E00.rxcal.json", BEFORE)
+        write_scal(cal / f"{COIL}_603C2E00.scal.json", BEFORE)
+        write_scal(cal / f"{COIL}_60AD9080.scal.json", AFTER, gain=2 * COIL_GAIN)
+        h5_path = build(data, cal, tmp_path)
+        try:
+            coils = {
+                station: archived_stage(h5_path, station, "h1", "coil_")
+                for station in ("MT001", "MT002")
+            }
+            for station, stamp, gain in (
+                ("MT001", BEFORE, COIL_GAIN),
+                ("MT002", AFTER, 2 * COIL_GAIN),
+            ):
+                assert np.allclose(coils[station].amplitudes, gain)
+                assert coils[station].calibration_date == MTime(time_stamp=stamp)
+            for station, stamp in (("MT001", BEFORE), ("MT002", AFTER)):
+                assert coils[station].name == f"coil_{COIL}_response{dated(stamp)}"
+        finally:
+            close_open_files()
+
+    def test_receiver_of_two_stations(self, tmp_path):
+        """Two stations on one receiver each read back the lowpass chosen"""
+        data = two_stations(tmp_path)
+        cal = tmp_path / "cal"
+        cal.mkdir()
+        write_rxcal(cal / "10128_603C2E00.rxcal.json", BEFORE)
+        write_rxcal(cal / "10128_60AD9080.rxcal.json", AFTER, gain=2.0)
+        write_scal(cal / f"{COIL}_603C2E00.scal.json", BEFORE)
+        h5_path = build(data, cal, tmp_path)
+        try:
+            lowpasses = {
+                (station, component): archived_stage(
+                    h5_path, station, component, "_lowpass"
+                )
+                for station in ("MT001", "MT002")
+                for component in ("e1", "h1")
+            }
+            for station, stamp, gain in (("MT001", BEFORE, 1.0), ("MT002", AFTER, 2.0)):
+                for component in ("e1", "h1"):
+                    lowpass = lowpasses[(station, component)]
+                    assert np.allclose(lowpass.amplitudes, gain)
+                    assert lowpass.calibration_date == MTime(time_stamp=stamp)
+            for station, stamp in (("MT001", BEFORE), ("MT002", AFTER)):
+                for component in ("e1", "h1"):
+                    name = lowpasses[(station, component)].name
+                    assert name.endswith(f"_lowpass{dated(stamp)}")
+        finally:
+            close_open_files()
+
+    def test_two_of_one_day_name_two_filters(self, tmp_path):
+        """Two calibrations of a serial on one day name two filters"""
+        data = two_stations(tmp_path)
+        cal = tmp_path / "cal"
+        cal.mkdir()
+        # both on the day of MT001, one before its start and one after
+        first = RECORDING_ID - 7200
+        second = RECORDING_ID + 7200
+        write_rxcal(cal / f"10128_{first:08X}.rxcal.json", first)
+        write_rxcal(cal / f"10128_{second:08X}.rxcal.json", second, gain=2.0)
+        write_scal(cal / f"{COIL}_{first:08X}.scal.json", first)
+        write_scal(cal / f"{COIL}_{second:08X}.scal.json", second, gain=2 * COIL_GAIN)
+        h5_path = build(data, cal, tmp_path)
+        try:
+            stages = {
+                (station, component, part): archived_stage(
+                    h5_path, station, component, part
+                )
+                for station in ("MT001", "MT002")
+                for component, part in (
+                    ("h1", "coil_"),
+                    ("e1", "_lowpass"),
+                    ("h1", "_lowpass"),
+                )
+            }
+        finally:
+            close_open_files()
+        for station, stamp, gain in (("MT001", first, 1.0), ("MT002", second, 2.0)):
+            coil = stages[(station, "h1", "coil_")]
+            assert np.allclose(coil.amplitudes, gain * COIL_GAIN)
+            assert coil.calibration_date == MTime(time_stamp=stamp)
+            for component in ("e1", "h1"):
+                lowpass = stages[(station, component, "_lowpass")]
+                assert np.allclose(lowpass.amplitudes, gain)
+                assert lowpass.calibration_date == MTime(time_stamp=stamp)
+        for station, stamp in (("MT001", first), ("MT002", second)):
+            coil = stages[(station, "h1", "coil_")]
+            assert coil.name == f"coil_{COIL}_response{dated(stamp)}"
+            for component in ("e1", "h1"):
+                name = stages[(station, component, "_lowpass")].name
+                assert name.endswith(f"_lowpass{dated(stamp)}")
+
+    def test_no_usable_date_keeps_the_name(self, tmp_path):
+        """A calibration stamped zero keeps its name and warns once in a build"""
+        data = two_stations(tmp_path)
+        cal = tmp_path / "cal"
+        cal.mkdir()
+        write_rxcal(cal / "10128_603C2E00.rxcal.json", BEFORE)
+        # the coil calibration before both stations is stamped zero
+        write_scal(cal / f"{COIL}_00000000.scal.json", 0)
+        write_scal(cal / f"{COIL}_60DBB400.scal.json", LATER, gain=2 * COIL_GAIN)
+        h5_path, messages = build_logged(
+            data / "10128_2021-04-27-032436", cal, tmp_path
+        )
+        try:
+            for station in ("MT001", "MT002"):
+                coil = archived_stage(h5_path, station, "h1", "coil_")
+                assert coil.name == f"coil_{COIL}_response"
+                assert np.allclose(coil.amplitudes, COIL_GAIN)
+        finally:
+            close_open_files()
+        undated = [m for m in messages if "no usable calibration date" in m]
+        assert len(undated) == 1
+        assert f"coil_{COIL}_response" in undated[0]
+
+    def test_one_per_serial_keeps_the_names(self, survey, tmp_path):
+        """With one calibration of each serial the stage names carry no date"""
+        h5_path = build(*survey, tmp_path)
+        try:
+            coil = archived_stage(h5_path, "MT001", "h1", "coil_")
+            assert coil.name == f"coil_{COIL}_response"
+            for component in ("e1", "h1"):
+                archived_stage(h5_path, "MT001", component, "hz_lowpass")
+        finally:
+            close_open_files()
 
 
 class TestNoCalibrations:

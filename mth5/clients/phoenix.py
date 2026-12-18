@@ -50,6 +50,8 @@ class PhoenixClient(ClientBase):
         # coils whose calibration names another model than the recording,
         # logged once each
         self._coil_model_mismatches = set()
+        # stages whose calibration has no usable date, logged once each
+        self._undated_stages = set()
         self.receiver_calibration_dict = receiver_calibration_dict
         self.sensor_calibration_dict = sensor_calibration_dict
 
@@ -272,6 +274,84 @@ class PhoenixClient(ClientBase):
             )
         return item
 
+    def _chosen_by_date(
+        self, calibration_files: dict, serial: str | None, start: MTime | None
+    ) -> bool:
+        """True if the calibration of `serial` is chosen by date.
+
+        It is when the start of the recording is known and the calibration
+        folder holds more than one calibration of the serial.
+        """
+        return start is not None and len(calibration_files.get(serial, [])) > 1
+
+    def _date_stage_names(
+        self, ch_ts, collection_metadata, component: str, start: MTime | None
+    ) -> None:
+        """Add the calibration time to the names of stages chosen by date.
+
+        MTH5 keeps one filter of a name in a survey, so the stages built from
+        a calibration chosen among several of a serial are named with its
+        date and time in UTC, ``<name>_<YYYYMMDD>_<HHMMSS>``: the receiver
+        lowpass when the receiver has several calibrations, and the coil
+        table of a magnetic channel when its coil has several. The name
+        changes in the channel response and in the channel metadata's list
+        of filters together.
+
+        Parameters
+        ----------
+        ch_ts : ChannelTS or list of ChannelTS
+            The channel of a file as read, or the bursts of a segmented file.
+        collection_metadata : PhoenixReceiverMetadata
+            Receiver metadata of the station.
+        component : str
+            Channel component, such as 'h1' or 'e1'.
+        start : MTime or None
+            Start of the station's recording.
+
+        Notes
+        -----
+        A stage with no usable calibration date (none, the empty date of
+        mt-metadata, or a date at or before 1970-01-01) keeps its name, with
+        a warning logged once for the name in a build.
+        """
+        date_lowpass = self._chosen_by_date(
+            self._receiver_calibration_files, collection_metadata.instrument_id, start
+        )
+        coil_name = None
+        if component.startswith("h"):
+            try:
+                sensor = getattr(collection_metadata, f"{component}_metadata").sensor
+                sensor_id = sensor.id
+            except (AttributeError, ValueError):
+                sensor_id = None
+            if self._chosen_by_date(self._sensor_calibration_files, sensor_id, start):
+                coil_name = f"coil_{sensor_id}_response".lower()
+        if not date_lowpass and coil_name is None:
+            return
+
+        epoch = MTime(time_stamp=0)
+        for item in ch_ts if isinstance(ch_ts, list) else [ch_ts]:
+            for stage in item.channel_response.filters_list:
+                name = stage.name.lower()
+                if not (
+                    name == coil_name or (date_lowpass and name.endswith("_lowpass"))
+                ):
+                    continue
+                date = stage.calibration_date
+                if date is None or date == MTime() or date <= epoch:
+                    if name not in self._undated_stages:
+                        self._undated_stages.add(name)
+                        self.logger.warning(
+                            f"Stage {stage.name} of {component} has no usable "
+                            "calibration date; its name is left without one."
+                        )
+                    continue
+                dated_name = f"{stage.name}_{date.time_stamp.strftime('%Y%m%d_%H%M%S')}"
+                for applied in item.channel_metadata.filters:
+                    if applied.name.lower() == name:
+                        applied.name = dated_name
+                stage.name = dated_name
+
     def _get_station_start(self, station_dict: dict) -> MTime | None:
         """The earliest start of the runs of a station, None if not known."""
         try:
@@ -281,8 +361,7 @@ class PhoenixClient(ClientBase):
 
     def _get_receiver_calibration(self, serial: str, start: MTime | None):
         """The receiver calibration of `serial` for a recording from `start`."""
-        candidates = self._receiver_calibration_files.get(serial, [])
-        if start is not None and len(candidates) > 1:
+        if self._chosen_by_date(self._receiver_calibration_files, serial, start):
             return self._nearest_calibration(
                 serial, self._receiver_calibration_files[serial], start
             )
@@ -323,9 +402,10 @@ class PhoenixClient(ClientBase):
             sensor_id = sensor.id
         except (AttributeError, ValueError):
             return None
-        candidates = self._sensor_calibration_files.get(sensor_id, [])
-        if start is not None and len(candidates) > 1:
-            calibration = self._nearest_calibration(sensor_id, candidates, start)
+        if self._chosen_by_date(self._sensor_calibration_files, sensor_id, start):
+            calibration = self._nearest_calibration(
+                sensor_id, self._sensor_calibration_files[sensor_id], start
+            )
         elif sensor_id in self.sensor_calibration_dict:
             calibration = self.sensor_calibration_dict[sensor_id]
         else:
@@ -397,7 +477,10 @@ class PhoenixClient(ClientBase):
         from ``sensor_calibration_dict``, so the coil stage comes first in
         the chain and carries the coil's name. Where a calibration folder
         holds several calibrations of one receiver or coil, the one dated
-        nearest before the start of the station's recording is used.
+        nearest before the start of the station's recording is used, and
+        the stages built from it are named with its date and time as well
+        (``_date_stage_names``), as MTH5 keeps one filter of a name in a
+        survey.
 
         Examples
         --------
@@ -410,6 +493,7 @@ class PhoenixClient(ClientBase):
                 setattr(self, key, value)
 
         run_dict = self.get_run_dict()
+        self._undated_stages = set()
 
         with MTH5(**self.h5_kwargs) as m:
             m.open_mth5(self.save_path, self.mth5_file_mode)
@@ -466,6 +550,14 @@ class PhoenixClient(ClientBase):
                                             station_start,
                                         ),
                                     },
+                                )
+                                # once per file read, as the bursts of a file
+                                # are used again by the runs that follow
+                                self._date_stage_names(
+                                    ch_ts,
+                                    collection_metadata,
+                                    row.component,
+                                    station_start,
                                 )
                         except OSError as error:
                             self.logger.warning(
