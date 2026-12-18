@@ -12,6 +12,7 @@
 # =============================================================================
 from pathlib import Path
 
+import numpy as np
 from mt_io.phoenix import PhoenixCollection
 from mt_io.phoenix.readers.calibrations import PhoenixCalibration
 from mt_metadata.common.mttime import MTime
@@ -52,6 +53,10 @@ class PhoenixClient(ClientBase):
         self._coil_model_mismatches = set()
         # stages whose calibration has no usable date, logged once each
         self._undated_stages = set()
+        # the filter of each name in each survey of a build, read from the
+        # archive at most once, and the stages already warned of
+        self._survey_filters = {}
+        self._filter_mismatches = set()
         self.receiver_calibration_dict = receiver_calibration_dict
         self.sensor_calibration_dict = sensor_calibration_dict
 
@@ -352,6 +357,83 @@ class PhoenixClient(ClientBase):
                         applied.name = dated_name
                 stage.name = dated_name
 
+    @staticmethod
+    def _same_filter(stage, stored) -> bool:
+        """True if two filters agree in type, units, gain and response table."""
+        if (stage.type, stage.units_in, stage.units_out) != (
+            stored.type,
+            stored.units_in,
+            stored.units_out,
+        ):
+            return False
+        if not np.isclose(stage.gain, stored.gain):
+            return False
+        for attr in ("frequencies", "amplitudes", "phases"):
+            values = getattr(stage, attr, None)
+            stored_values = getattr(stored, attr, None)
+            if values is None and stored_values is None:
+                continue
+            if values is None or stored_values is None:
+                return False
+            values = np.asarray(values)
+            stored_values = np.asarray(stored_values)
+            if values.shape != stored_values.shape or not np.allclose(
+                values, stored_values
+            ):
+                return False
+        return True
+
+    def _check_stored_filters(
+        self, ch_ts, survey_group, station_id: str, component: str
+    ) -> None:
+        """Warn where a stage differs from the filter of its name in the survey.
+
+        MTH5 keeps one filter of a name in a survey: a channel whose stage
+        has the name of a stored filter is read back with the stored one.
+        Each stage is compared with the filter of its name written earlier
+        in this build or already in the archive, and a difference in type,
+        units, gain or response table is logged once for the stage and the
+        station. What is stored is not changed.
+
+        Parameters
+        ----------
+        ch_ts : ChannelTS or list of ChannelTS
+            The channel of a file as read, or the bursts of a segmented file,
+            which share one response.
+        survey_group : SurveyGroup
+            The survey the channel is written to.
+        station_id : str
+            Station of the channel.
+        component : str
+            Channel component, such as 'h1' or 'e1'.
+        """
+        if isinstance(ch_ts, list):
+            if not ch_ts:
+                return
+            ch_ts = ch_ts[0]
+        survey_path = survey_group.hdf5_group.name
+        for stage in ch_ts.channel_response.filters_list:
+            # MTH5 stores a filter under this form of its name
+            name = stage.name.replace("/", " per ").lower()
+            key = (survey_path, name)
+            if key not in self._survey_filters:
+                filters_group = survey_group.filters_group
+                if name in filters_group.filter_dict:
+                    stored = filters_group.to_filter_object(name)
+                else:
+                    stored = stage.copy()
+                self._survey_filters[key] = stored
+            if self._same_filter(stage, self._survey_filters[key]):
+                continue
+            if (key, station_id) in self._filter_mismatches:
+                continue
+            self._filter_mismatches.add((key, station_id))
+            self.logger.warning(
+                f"Stage {name} of {component} at station {station_id} differs "
+                f"from the filter of that name already in the survey; MTH5 keeps "
+                f"the stored filter, and {component} will use it."
+            )
+
     def _get_station_start(self, station_dict: dict) -> MTime | None:
         """The earliest start of the runs of a station, None if not known."""
         try:
@@ -480,7 +562,8 @@ class PhoenixClient(ClientBase):
         nearest before the start of the station's recording is used, and
         the stages built from it are named with its date and time as well
         (``_date_stage_names``), as MTH5 keeps one filter of a name in a
-        survey.
+        survey. A stage whose name the survey already holds for another
+        filter is logged as a warning (``_check_stored_filters``).
 
         Examples
         --------
@@ -494,6 +577,8 @@ class PhoenixClient(ClientBase):
 
         run_dict = self.get_run_dict()
         self._undated_stages = set()
+        self._survey_filters = {}
+        self._filter_mismatches = set()
 
         with MTH5(**self.h5_kwargs) as m:
             m.open_mth5(self.save_path, self.mth5_file_mode)
@@ -558,6 +643,12 @@ class PhoenixClient(ClientBase):
                                     collection_metadata,
                                     row.component,
                                     station_start,
+                                )
+                                self._check_stored_filters(
+                                    ch_ts,
+                                    survey_group,
+                                    station_metadata.id,
+                                    row.component,
                                 )
                         except OSError as error:
                             self.logger.warning(

@@ -726,6 +726,69 @@ class TestStageNamesByDate:
             close_open_files()
 
 
+def append_second_station(tmp_path, gain):
+    """MT001 built with one coil table, then MT002 added with another.
+
+    Each station has its own calibration folder, with one calibration of
+    the coil, of `gain` for MT002; both are written to one archive. Returns
+    the path of the archive and the warnings of the second build.
+    """
+    first = write_station(tmp_path / "data1" / "10128_2021-04-27-032436")
+    cal1 = tmp_path / "cal1"
+    cal1.mkdir()
+    write_rxcal(cal1 / "10128_603C2E00.rxcal.json", BEFORE)
+    write_scal(cal1 / f"{COIL}_603C2E00.scal.json", BEFORE)
+    build(first.parent, cal1, tmp_path)
+    close_open_files()
+    second = write_station(
+        tmp_path / "data2" / "10128_2021-06-10-032436",
+        recording_id=LATER_RECORDING_ID,
+        station="MT002",
+    )
+    cal2 = tmp_path / "cal2"
+    cal2.mkdir()
+    write_rxcal(cal2 / "10128_603C2E00.rxcal.json", BEFORE)
+    write_scal(cal2 / f"{COIL}_60AD9080.scal.json", AFTER, gain=gain)
+    return build_logged(second, cal2, tmp_path)
+
+
+class TestStoredFilterNames:
+    def test_other_table_of_a_stored_name(self, tmp_path):
+        """A stage of a stored name and another table warns; the stored one stays"""
+        h5_path, messages = append_second_station(tmp_path, 2 * COIL_GAIN)
+        try:
+            coil = archived_stage(h5_path, "MT002", "h1", "coil_")
+        finally:
+            close_open_files()
+        assert coil.name == f"coil_{COIL}_response"
+        assert np.allclose(coil.amplitudes, COIL_GAIN)
+        warned = [m for m in messages if f"coil_{COIL}_response" in m]
+        assert len(warned) == 1
+        assert "MT002" in warned[0]
+        assert "h1" in warned[0]
+
+    def test_equal_stage_quiet(self, tmp_path):
+        """A stage equal to the stored one of its name gives no warning"""
+        h5_path, messages = append_second_station(tmp_path, COIL_GAIN)
+        close_open_files()
+        assert not any("differs" in m for m in messages)
+
+    def test_two_stations_of_one_build_quiet(self, survey, tmp_path):
+        """Two stations of one build on the same calibrations give no warning"""
+        data, cal = survey
+        write_station(
+            data / "10128_2021-06-10-032436",
+            recording_id=LATER_RECORDING_ID,
+            station="MT002",
+        )
+        try:
+            _, messages = build_logged(data / "10128_2021-04-27-032436", cal, tmp_path)
+        finally:
+            close_open_files()
+        assert not any("differs" in m for m in messages)
+        assert not any("Could not find" in m for m in messages)
+
+
 class TestNoCalibrations:
     def test_none_for_the_coils(self, tmp_path):
         """No sensor calibrations given leaves an empty dictionary"""
