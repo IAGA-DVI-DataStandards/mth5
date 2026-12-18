@@ -13,9 +13,23 @@ from mt_metadata.processing.aurora.decimation_level import (
     DecimationLevel as AuroraDecimationLevel,
 )
 from mt_metadata.processing.fourier_coefficients import Decimation as FCDecimation
+from mt_metadata.processing.fourier_coefficients import FCChannel
+from mt_timeseries.spectre.prewhitening import apply_prewhitening, apply_recoloring
 from mt_timeseries.spectre.spectrogram import Spectrogram
 
-from .prewhitening import apply_prewhitening, apply_recoloring
+
+def _prewhitening_attrs(result: FCChannel) -> dict[str, object]:
+    """Serialize fitted prewhitening metadata for transient xarray transport."""
+    prewhitening = result.prewhitening
+    return {
+        "type": prewhitening.type.value,
+        "ar_order": prewhitening.ar_order,
+        "ma_order": prewhitening.ma_order,
+        "fit_domain": prewhitening.fit_domain,
+        "response_convention": prewhitening.response_convention,
+        "ar_coefficients": prewhitening.ar_coefficients,
+        "ma_coefficients": prewhitening.ma_coefficients,
+    }
 
 
 def run_ts_to_stft_scipy(
@@ -40,7 +54,10 @@ def run_ts_to_stft_scipy(
     stft_obj : xarray.core.dataset.Dataset
         Time series of Fourier coefficients
     """
-    run_xrds = apply_prewhitening(decimation_obj.stft.prewhitening_type, run_xrds_orig)
+    run_xrds, prewhitening_results = apply_prewhitening(
+        decimation_obj.stft,
+        run_xrds_orig,
+    )
 
     stft_obj = xr.Dataset()
     for channel_id in run_xrds.data_vars:
@@ -72,9 +89,20 @@ def run_ts_to_stft_scipy(
             dims=["time", "frequency"],
             coords={"frequency": ff, "time": time_axis},
         )
+        if channel_id in prewhitening_results:
+            xrd.attrs["prewhitening"] = _prewhitening_attrs(
+                prewhitening_results[channel_id]
+            )
         stft_obj.update({channel_id: xrd})
 
     if decimation_obj.stft.recoloring:
-        stft_obj = apply_recoloring(decimation_obj.stft.prewhitening_type, stft_obj)
+        stft_obj = apply_recoloring(
+            decimation_obj.stft,
+            stft_obj,
+            decimation_obj.decimation.sample_rate,
+            prewhitening_results,
+        )
+        for channel_id, result in prewhitening_results.items():
+            stft_obj[channel_id].attrs["prewhitening"] = _prewhitening_attrs(result)
 
     return Spectrogram(dataset=stft_obj)

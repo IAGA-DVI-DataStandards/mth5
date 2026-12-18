@@ -88,7 +88,7 @@ jobs:
       - name: Publish to TestPyPI
         id: test-pypi
         if: steps.release_label_check.outputs.should_publish == 'true'
-        uses: pypa/gh-action-pypi-publish@v1.13.0
+        uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
           skip-existing: true
@@ -97,7 +97,7 @@ jobs:
       - name: Publish to PyPI
         id: pypi
         if: steps.release_label_check.outputs.should_publish == 'true' && steps.test-pypi.outcome == 'success'
-        uses: pypa/gh-action-pypi-publish@v1.13.0
+        uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           skip-existing: true
 
