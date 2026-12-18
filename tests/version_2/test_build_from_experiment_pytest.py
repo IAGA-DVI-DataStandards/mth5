@@ -288,7 +288,7 @@ class TestMTH5TimeSeries:
                 continue
 
             if key == "run_list":
-                assert run_ts.station_metadata.run_list == ["a", "b", "c", "d", "e"]
+                assert run_ts.station_metadata.run_list == [run_id]
             else:
                 expected = (
                     experiment_from_xml.surveys[0].stations[0].get_attr_from_name(key)
@@ -350,7 +350,7 @@ class TestMTH5TimeSeries:
                 continue
 
             if key in ["run_list", "channels_recorded"]:
-                assert ch_ts.station_metadata.run_list == ["a", "b", "c", "d", "e"]
+                assert ch_ts.station_metadata.run_list == [run_id]
             else:
                 expected = (
                     experiment_from_xml.surveys[0].stations[0].get_attr_from_name(key)

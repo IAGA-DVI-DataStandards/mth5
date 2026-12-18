@@ -973,7 +973,8 @@ class RunGroup(BaseGroup):
 
         Notes
         -----
-        - Includes run, station, and survey metadata in the output
+        - Includes run, station, and survey metadata in the output; the
+          station metadata lists this run only, not every run of the station
         - Skips the 'summary' group which is not a channel
         - If start is specified, performs time slicing; otherwise returns full data
         - Channels keep the order of the run, whatever the order of ``channels``;
