@@ -18,10 +18,12 @@ import pandas as pd
 import xarray as xr
 from mt_metadata.features import FeatureDecimationChannel
 from mt_metadata.processing.fourier_coefficients.decimation import Decimation
+from mt_metadata.processing.prewhitening import Prewhitening
 
 from mth5.groups import BaseGroup, FeatureChannelDataset, RunGroup
 from mth5.helpers import validate_name
 from mth5.utils.exceptions import MTH5Error
+
 
 # =============================================================================
 """feature -> FeatureMasterGroup -> FeatureGroup -> DecimationLevelGroup -> ChannelGroup -> FeatureChannelDataset"""
@@ -1076,6 +1078,10 @@ class FeatureDecimationGroup(BaseGroup):
         """Copy fitted prewhitening metadata from a Fourier data array."""
         result = data_array.attrs.get("prewhitening")
         if result is None:
+            return
+
+        if "type" in result:
+            channel_metadata.prewhitening = Prewhitening.model_validate(result)
             return
 
         channel_metadata.prewhitening_type = data_array.attrs["prewhitening_type"]
