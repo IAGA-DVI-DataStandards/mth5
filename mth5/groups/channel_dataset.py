@@ -310,7 +310,8 @@ class ChannelDataset:
         Returns
         -------
         metadata.Station
-            Station metadata object with run and channel information.
+            Station metadata object with run and channel information. Its
+            run list holds the channel's own run only.
 
         Examples
         --------
@@ -321,14 +322,17 @@ class ChannelDataset:
         return self._station_metadata_with(self.run_metadata)
 
     def _station_metadata_with(self, run_metadata: metadata.Run) -> metadata.Station:
-        """Station metadata from the station group holding `run_metadata`."""
+        """
+        Station metadata from the station group holding `run_metadata`.
+
+        The run list holds `run_metadata` only, as in
+        RunGroup.station_metadata, not every run of the station.
+        """
+        meta_dict = dict(self.hdf5_dataset.parent.parent.attrs)
+        meta_dict["run_list"] = [run_metadata.id]
         station_metadata = metadata.Station()
         station_metadata.from_dict(
-            {
-                "station": read_attrs_to_dict(
-                    dict(self.hdf5_dataset.parent.parent.attrs), station_metadata
-                )
-            }
+            {"station": read_attrs_to_dict(meta_dict, station_metadata)}
         )
         station_metadata.add_run(run_metadata)
         return station_metadata
